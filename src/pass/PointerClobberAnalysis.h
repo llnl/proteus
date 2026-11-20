@@ -236,9 +236,7 @@ public:
   }
 
   MemorySSAClobber
-  query(const MemoryLocation &Location, Instruction &UseBoundary,
-        function_ref<ConnectionResult(CallBase &, const MemoryLocation &)>
-            ConnectionQuery = nullptr) {
+  query(const MemoryLocation &Location, Instruction &UseBoundary) {
     FunctionMemorySSAState &State = getState(*UseBoundary.getFunction());
     MemorySSA &MSSA = State.getMemorySSA();
     MemoryAccess *Before = getStateBefore(MSSA, UseBoundary);
@@ -281,14 +279,10 @@ public:
       if (auto *Def = dyn_cast<MemoryDef>(Clobber)) {
         auto *CB = dyn_cast_or_null<CallBase>(Def->getMemoryInst());
         if (CB) {
-          ConnectionResult Connectivity = ConnectionQuery
-                                              ? ConnectionQuery(*CB, Location)
-                                              : ConnectionResult::Unresolved;
-          // A completed disconnection proof from collection can discharge a
-          // clobber. Absence from an incomplete candidate set cannot. Retain
-          // existing call-effect proofs for cases the graph does not cover.
-          if (Connectivity == ConnectionResult::Disconnected ||
-              CallWrites.cannotModify(*CB, Location))
+          // Connectivity discovers candidates; it does not prove isolation
+          // from pointers published before this function started. Discharge
+          // a call only with an independent memory-effect/isolation proof.
+          if (CallWrites.cannotModify(*CB, Location))
             Result = Refine(Def->getDefiningAccess());
         }
       } else if (auto *Phi = dyn_cast<MemoryPhi>(Clobber)) {

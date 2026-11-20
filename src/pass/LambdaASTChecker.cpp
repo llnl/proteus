@@ -318,6 +318,55 @@ bool expressionContains(const clang::Expr *Haystack,
 class WrapperPointerTypeVisitor
     : public clang::RecursiveASTVisitor<WrapperPointerTypeVisitor> {
 public:
+  explicit WrapperPointerTypeVisitor(
+      const llvm::DenseSet<const clang::VarDecl *> *Aliases = nullptr)
+      : Aliases(Aliases) {}
+
+  bool TraverseStmt(clang::Stmt *Statement) {
+    // Publication tracks pointer values, not all computations that consume a
+    // pointer. Keep explicit pointer-to-integer casts so address encoding does
+    // not hide publication, but stop at scalar loads, calls and comparisons.
+    if (Aliases) {
+      if (const auto *Expression =
+              llvm::dyn_cast_or_null<clang::Expr>(Statement)) {
+        clang::QualType Type = Expression->getType();
+        bool Scalar = !Type->isPointerType() && !Type->isRecordType() &&
+                      !Type->isArrayType();
+        if (Type->isBooleanType() ||
+            llvm::isa<clang::UnaryExprOrTypeTraitExpr>(Expression) ||
+            (Scalar && (llvm::isa<clang::CallExpr>(Expression) ||
+                        llvm::isa<clang::MemberExpr>(Expression) ||
+                        llvm::isa<clang::ArraySubscriptExpr>(Expression))))
+          return true;
+        if (const auto *Unary =
+                llvm::dyn_cast<clang::UnaryOperator>(Expression))
+          if (Scalar && Unary->getOpcode() == clang::UO_Deref)
+            return true;
+        if (auto *Binary = llvm::dyn_cast<clang::BinaryOperator>(Statement)) {
+          if (Binary->isComparisonOp() || Binary->isLogicalOp() ||
+              (Binary->getOpcode() == clang::BO_Sub &&
+               Binary->getLHS()->getType()->isPointerType() &&
+               Binary->getRHS()->getType()->isPointerType()))
+            return true;
+          if (Binary->getOpcode() == clang::BO_Comma)
+            return TraverseStmt(Binary->getRHS());
+        }
+        if (auto *Conditional =
+                llvm::dyn_cast<clang::ConditionalOperator>(Statement))
+          return TraverseStmt(Conditional->getTrueExpr()) &&
+                 TraverseStmt(Conditional->getFalseExpr());
+      }
+    }
+    return RecursiveASTVisitor::TraverseStmt(Statement);
+  }
+
+  bool VisitDeclRefExpr(clang::DeclRefExpr *Reference) {
+    const auto *Variable = llvm::dyn_cast<clang::VarDecl>(Reference->getDecl());
+    Found |=
+        Aliases && Variable && Aliases->contains(Variable->getCanonicalDecl());
+    return !Found;
+  }
+
   bool VisitExpr(clang::Expr *Expression) {
     clang::QualType Type = Expression->getType();
     Found |= Type->isPointerType() &&
@@ -328,11 +377,14 @@ public:
   bool found() const { return Found; }
 
 private:
+  const llvm::DenseSet<const clang::VarDecl *> *Aliases;
   bool Found = false;
 };
 
-bool expressionContainsWrapperPointer(const clang::Expr *Expression) {
-  WrapperPointerTypeVisitor Visitor;
+bool expressionContainsWrapperPointer(
+    const clang::Expr *Expression,
+    const llvm::DenseSet<const clang::VarDecl *> *Aliases = nullptr) {
+  WrapperPointerTypeVisitor Visitor(Aliases);
   Visitor.TraverseStmt(const_cast<clang::Expr *>(Expression));
   return Visitor.found();
 }
@@ -344,26 +396,77 @@ bool referencesVariable(const clang::Stmt *Statement,
   return Visitor.found();
 }
 
-class GlobalReferenceVisitor
-    : public clang::RecursiveASTVisitor<GlobalReferenceVisitor> {
-public:
-  bool VisitDeclRefExpr(clang::DeclRefExpr *Reference) {
-    const auto *Variable = llvm::dyn_cast<clang::VarDecl>(Reference->getDecl());
-    Found |= Variable && Variable->hasGlobalStorage() &&
-             !llvm::isa<clang::ParmVarDecl>(Variable);
-    return !Found;
+// Follow the storage expression, not index/offset computations. In particular,
+// a global used to index a local array does not give that array global
+// lifetime.
+const clang::VarDecl *storageVariable(const clang::Expr *Expression) {
+  Expression = ignoreTransparentExprs(Expression);
+  if (const auto *Ref = llvm::dyn_cast<clang::DeclRefExpr>(Expression))
+    return llvm::dyn_cast<clang::VarDecl>(Ref->getDecl());
+  if (const auto *Member = llvm::dyn_cast<clang::MemberExpr>(Expression))
+    return storageVariable(Member->getBase());
+  if (const auto *Index = llvm::dyn_cast<clang::ArraySubscriptExpr>(Expression))
+    return storageVariable(Index->getBase());
+  if (const auto *Unary = llvm::dyn_cast<clang::UnaryOperator>(Expression))
+    if (Unary->getOpcode() == clang::UO_Deref ||
+        Unary->getOpcode() == clang::UO_AddrOf)
+      return storageVariable(Unary->getSubExpr());
+  if (const auto *Binary = llvm::dyn_cast<clang::BinaryOperator>(Expression)) {
+    if (Binary->getOpcode() == clang::BO_Comma)
+      return storageVariable(Binary->getRHS());
+    if (Binary->isAdditiveOp()) {
+      if (Binary->getLHS()->getType()->isPointerType())
+        return storageVariable(Binary->getLHS());
+      if (Binary->getRHS()->getType()->isPointerType())
+        return storageVariable(Binary->getRHS());
+    }
   }
+  return nullptr;
+}
 
-  bool found() const { return Found; }
-
-private:
-  bool Found = false;
-};
-
-bool referencesGlobalStorage(const clang::Stmt *Statement) {
-  GlobalReferenceVisitor Visitor;
-  Visitor.TraverseStmt(const_cast<clang::Stmt *>(Statement));
-  return Visitor.found();
+bool referencesGlobalStorage(
+    const clang::Expr *Expression,
+    const llvm::DenseSet<const clang::VarDecl *> *GlobalAliases = nullptr,
+    bool FollowPointer = false) {
+  Expression = ignoreTransparentExprs(Expression);
+  if (const auto *Conditional =
+          llvm::dyn_cast<clang::ConditionalOperator>(Expression))
+    return referencesGlobalStorage(Conditional->getTrueExpr(), GlobalAliases,
+                                   FollowPointer) ||
+           referencesGlobalStorage(Conditional->getFalseExpr(), GlobalAliases,
+                                   FollowPointer);
+  if (const auto *Member = llvm::dyn_cast<clang::MemberExpr>(Expression))
+    return referencesGlobalStorage(Member->getBase(), GlobalAliases,
+                                   Member->isArrow());
+  if (const auto *Index = llvm::dyn_cast<clang::ArraySubscriptExpr>(Expression))
+    return referencesGlobalStorage(Index->getBase(), GlobalAliases, true);
+  if (const auto *Unary = llvm::dyn_cast<clang::UnaryOperator>(Expression)) {
+    if (Unary->getOpcode() == clang::UO_Deref)
+      return referencesGlobalStorage(Unary->getSubExpr(), GlobalAliases, true);
+    if (Unary->getOpcode() == clang::UO_AddrOf)
+      return referencesGlobalStorage(Unary->getSubExpr(), GlobalAliases, false);
+  }
+  if (const auto *Binary = llvm::dyn_cast<clang::BinaryOperator>(Expression)) {
+    if (Binary->getOpcode() == clang::BO_Comma)
+      return referencesGlobalStorage(Binary->getRHS(), GlobalAliases,
+                                     FollowPointer);
+    if (Binary->isAdditiveOp()) {
+      if (Binary->getLHS()->getType()->isPointerType())
+        return referencesGlobalStorage(Binary->getLHS(), GlobalAliases, true);
+      if (Binary->getRHS()->getType()->isPointerType())
+        return referencesGlobalStorage(Binary->getRHS(), GlobalAliases, true);
+    }
+  }
+  const auto *Variable = storageVariable(Expression);
+  if (!Variable)
+    return false;
+  if (Variable->hasGlobalStorage() && !llvm::isa<clang::ParmVarDecl>(Variable))
+    return true;
+  // A pointer variable referring to a global is still itself local. Consult
+  // its pointee fact only when dereferencing it (or a reference variable).
+  return GlobalAliases &&
+         (FollowPointer || Variable->getType()->isReferenceType()) &&
+         GlobalAliases->contains(Variable->getCanonicalDecl());
 }
 
 struct ParameterEffects {
@@ -818,27 +921,60 @@ public:
   }
 
   bool VisitVarDecl(clang::VarDecl *Variable) {
-    if (!Variable->hasGlobalStorage())
-      return true;
-    if (typeContainsLambdaFunctorWrapper(Variable->getType()))
-      GlobalWrapperStorage.push_back(Variable);
-    else if (typeContainsLambdaFunctorWrapper(Variable->getType(), 0, true) ||
-             (Variable->hasInit() &&
-              expressionContainsWrapperPointer(Variable->getInit())))
-      GlobalWrapperPointerStorage.push_back(Variable);
+    Variables.push_back(Variable);
+    if (Variable->hasInit())
+      PointerAssignments.emplace_back(Variable->getCanonicalDecl(),
+                                      Variable->getInit());
     return true;
   }
 
   bool VisitBinaryOperator(clang::BinaryOperator *Operator) {
-    // Also diagnose direct publication through erased global storage. Typed
-    // globals are diagnosed at their declarations instead.
-    if (Operator->isAssignmentOp() &&
-        !typeContainsLambdaFunctorWrapper(Operator->getLHS()->getType(), 0,
-                                          true) &&
-        referencesGlobalStorage(Operator->getLHS()) &&
-        expressionContainsWrapperPointer(Operator->getRHS()))
-      GlobalWrapperPublications.push_back(Operator);
+    if (Operator->isAssignmentOp()) {
+      Assignments.push_back(Operator);
+      if (const auto *Variable = storageVariable(Operator->getLHS()))
+        PointerAssignments.emplace_back(Variable->getCanonicalDecl(),
+                                        Operator->getRHS());
+    }
     return true;
+  }
+
+  void collectGlobalPublications() {
+    // A flow-insensitive fixed point also handles assignment chains and loops.
+    // This set enforces the frontend contract; it is not an alias proof used
+    // by the device provenance analysis.
+    llvm::DenseSet<const clang::VarDecl *> Aliases;
+    llvm::DenseSet<const clang::VarDecl *> GlobalAliases;
+    bool Changed;
+    do {
+      Changed = false;
+      for (const auto &Assignment : PointerAssignments) {
+        if (!Aliases.contains(Assignment.first) &&
+            expressionContainsWrapperPointer(Assignment.second, &Aliases))
+          Changed |= Aliases.insert(Assignment.first).second;
+        if (!GlobalAliases.contains(Assignment.first) &&
+            (Assignment.first->getType()->isPointerType() ||
+             Assignment.first->getType()->isReferenceType()) &&
+            referencesGlobalStorage(Assignment.second, &GlobalAliases, true))
+          Changed |= GlobalAliases.insert(Assignment.first).second;
+      }
+    } while (Changed);
+
+    for (clang::VarDecl *Variable : Variables) {
+      if (!Variable->hasGlobalStorage())
+        continue;
+      if (typeContainsLambdaFunctorWrapper(Variable->getType()))
+        GlobalWrapperStorage.push_back(Variable);
+      else if (typeContainsLambdaFunctorWrapper(Variable->getType(), 0, true) ||
+               (Variable->hasInit() && expressionContainsWrapperPointer(
+                                           Variable->getInit(), &Aliases)))
+        GlobalWrapperPointerStorage.push_back(Variable);
+    }
+    for (clang::BinaryOperator *Operator : Assignments)
+      if (!typeContainsLambdaFunctorWrapper(Operator->getLHS()->getType(), 0,
+                                            true) &&
+          referencesGlobalStorage(Operator->getLHS(), &GlobalAliases) &&
+          expressionContainsWrapperPointer(Operator->getRHS(), &Aliases))
+        GlobalWrapperPublications.push_back(Operator);
   }
 
   bool VisitCXXRecordDecl(clang::CXXRecordDecl *Record) {
@@ -871,6 +1007,10 @@ public:
   llvm::SmallVector<clang::VarDecl *, 8> GlobalWrapperStorage;
   llvm::SmallVector<clang::VarDecl *, 8> GlobalWrapperPointerStorage;
   llvm::SmallVector<clang::Expr *, 8> GlobalWrapperPublications;
+  llvm::SmallVector<clang::VarDecl *, 32> Variables;
+  llvm::SmallVector<clang::BinaryOperator *, 32> Assignments;
+  llvm::SmallVector<std::pair<const clang::VarDecl *, const clang::Expr *>, 32>
+      PointerAssignments;
   llvm::SmallVector<clang::FunctionDecl *, 32> Functions;
   llvm::SmallVector<clang::CallExpr *, 16> JitVariableCalls;
   llvm::SmallVector<clang::CallExpr *, 16> RegisterLambdaCalls;
@@ -887,6 +1027,7 @@ public:
   void HandleTranslationUnit(clang::ASTContext &Context) override {
     LambdaVisitor Visitor;
     Visitor.TraverseDecl(Context.getTranslationUnitDecl());
+    Visitor.collectGlobalPublications();
 
     llvm::DenseMap<const clang::CallExpr *, const clang::LambdaExpr *>
         CaptureInitializers;

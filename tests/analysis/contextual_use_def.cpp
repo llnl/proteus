@@ -227,9 +227,11 @@ int main(int Argc, char **Argv) {
   require(Graph.callConnection(*OutputCalls.front(), OutputTracked,
                                AliasingContext) == ConnectionResult::Connected,
           "aliasing writer was classified as disconnected");
+  // Graph disconnection is candidate-discovery information. Until the write
+  // proof can use this caller context, retain the oracle's possible clobber.
   require(
-      unchanged(*OutputHelper, *OutputCalls.back(), Oracle, DisjointContext),
-      "collector did not discharge the disconnected call");
+      !unchanged(*OutputHelper, *OutputCalls.back(), Oracle, DisjointContext),
+      "graph disconnection bypassed the independent call-write proof");
   require(
       !unchanged(*OutputHelper, *OutputCalls.back(), Oracle, AliasingContext),
       "collector skipped the connected writer");
@@ -283,11 +285,7 @@ int main(int Argc, char **Argv) {
                                nullptr, AfterAliasingWriter) ==
               ConnectionResult::Connected,
           "writer reached through an aliasing slot was discharged");
-  auto AliasingClobber =
-      Oracle->query(AliasingTracked, *AfterAliasingWriter,
-                    [&](CallBase &CB, const MemoryLocation &Location) {
-                      return Graph.callConnection(CB, Location, nullptr, &CB);
-                    });
+  auto AliasingClobber = Oracle->query(AliasingTracked, *AfterAliasingWriter);
   require(AliasingClobber.Kind == MemorySSAClobberKind::Definition &&
               AliasingClobber.ClobberingInstruction ==
                   AliasingContainerCalls.front(),
