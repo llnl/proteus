@@ -8,7 +8,7 @@
 #include <proteus/JitInterface.h>
 
 // The IR analysis assumes closures move as whole objects (the witness model;
-// docs/dev/design/lambda-closure-provenance.md). The checker diagnoses
+// The checker diagnoses
 // exactly the constructs that can break that assumption -- writes through
 // type-erased pointers, partial-overlap memory builtins, unions -- while the
 // whole-object and non-overlapping forms of the same constructs stay legal:
