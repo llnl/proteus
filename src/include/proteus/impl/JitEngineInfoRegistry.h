@@ -14,10 +14,10 @@
 
 #include "proteus/impl/CompilerInterfaceRuntimeConstantInfo.h"
 
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallVector.h>
 
 #include <cstdint>
-#include <unordered_map>
 
 namespace proteus {
 
@@ -60,13 +60,15 @@ public:
     return Instance;
   }
 
-  std::unordered_map<void *, RegisterFatBinaryInfo> FatbinaryMap;
+  // Keep registration order: JitEngineDevice binds the first registration of
+  // a kernel that several fat binaries register, so this order decides which
+  // copy every run uses.
+  MapVector<void *, RegisterFatBinaryInfo> FatbinaryMap;
   SmallVector<RegisterLinkedBinaryInfo> RegisteredLinkedBinaries;
 
   void registerFatBinary(void *Handle, void *FatbinWrapper,
                          const char *ModuleId) {
-    FatbinaryMap.emplace(
-        Handle, RegisterFatBinaryInfo(Handle, FatbinWrapper, ModuleId));
+    FatbinaryMap.try_emplace(Handle, Handle, FatbinWrapper, ModuleId);
   }
 
   // Register linked binary is CUDA specific.
@@ -76,26 +78,33 @@ public:
 
   void registerFunction(void *Handle, void *Kernel, char *KernelName,
                         ArrayRef<RuntimeConstantInfo *> RCInfoArray) {
-    auto &FatbinInfo = FatbinaryMap.at(Handle);
+    auto &FatbinInfo = getFatbinInfo(Handle);
     FatbinInfo.Functions.push_back({Handle, Kernel, KernelName, RCInfoArray});
   }
 
   void registerVar(void *Handle, const void *HostAddr, const char *VarName,
                    uint64_t VarSize) {
-    auto &FatbinInfo = FatbinaryMap.at(Handle);
+    auto &FatbinInfo = getFatbinInfo(Handle);
     FatbinInfo.Vars.push_back({Handle, HostAddr, VarName, VarSize});
   }
 
   void registerFatBinaryEnd(void *Handle) {
     // CUDA specific: associate any registered linked binary with this fat
     // binary.
-    auto &FatbinInfo = FatbinaryMap.at(Handle);
+    auto &FatbinInfo = getFatbinInfo(Handle);
     FatbinInfo.LinkedBinaries = RegisteredLinkedBinaries;
     RegisteredLinkedBinaries.clear();
   }
 
 private:
   JitEngineInfoRegistry() = default;
+
+  RegisterFatBinaryInfo &getFatbinInfo(void *Handle) {
+    auto It = FatbinaryMap.find(Handle);
+    if (It == FatbinaryMap.end())
+      reportFatalError("Expected registered fat binary handle");
+    return It->second;
+  }
 };
 
 } // namespace proteus
