@@ -79,6 +79,9 @@ add_library(proteusFrontend INTERFACE)
 
 target_compile_definitions(proteus PRIVATE ${LLVM_DEFINITIONS})
 target_compile_definitions(proteusCore INTERFACE ${LLVM_DEFINITIONS})
+target_compile_definitions(proteus PUBLIC ${PROTEUS_LLVM_PASSPLUGIN_DEFINITIONS})
+target_compile_definitions(proteusCore
+  INTERFACE ${PROTEUS_LLVM_PASSPLUGIN_DEFINITIONS})
 
 if(DEFINED LLVM_INSTALL_PREFIX AND NOT LLVM_INSTALL_PREFIX STREQUAL "")
   target_compile_definitions(
