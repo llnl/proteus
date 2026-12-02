@@ -29,7 +29,8 @@ else()
 endif()
 
 add_library(JITTestPass MODULE JITTestPass.cpp)
-target_compile_definitions(JITTestPass PRIVATE ${LLVM_DEFINITIONS})
+target_compile_definitions(JITTestPass PRIVATE ${LLVM_DEFINITIONS}
+  ${PROTEUS_LLVM_PASSPLUGIN_DEFINITIONS})
 target_include_directories(JITTestPass SYSTEM PRIVATE "${LLVM_INSTALL_DIR}/include")
 
 if(LLVM_LINK_LLVM_DYLIB)

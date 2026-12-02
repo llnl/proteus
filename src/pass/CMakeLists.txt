@@ -35,6 +35,8 @@ target_include_directories(ProteusPassObjects
 
 target_include_directories(ProteusPassObjects
   SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(ProteusPassObjects
+  PRIVATE ${PROTEUS_LLVM_PASSPLUGIN_DEFINITIONS})
 
 if(NOT LLVM_ENABLE_RTTI)
   target_compile_options(ProteusPassObjects PRIVATE -fno-rtti)
