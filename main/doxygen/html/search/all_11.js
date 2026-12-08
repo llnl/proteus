@@ -40,7 +40,7 @@ var searchData=
   ['resolvedtoolpath_37',['ResolvedToolPath',['../structproteus_1_1ResolvedToolPath.html',1,'proteus']]],
   ['resolvegv_38',['resolveGV',['../structproteus_1_1LinkingCloner.html#acdedf529d1f617afd3ba33bf8f58d018',1,'proteus::LinkingCloner']]],
   ['resolvehiptoolchain_39',['resolveHIPToolchain',['../namespaceproteus.html#a8e65804b7a3b913ea78fa24e79bc3673',1,'proteus']]],
-  ['ret_40',['ret',['../classproteus_1_1FuncBase.html#a9f22a8ccf3bcde167855d082bc1645e8',1,'proteus::FuncBase::ret(const Var&lt; T &gt; &amp;RetVal)'],['../classproteus_1_1FuncBase.html#a9b1b7b33a6d5673daaea3ad3b5e525f3',1,'proteus::FuncBase::ret()'],['../structproteus_1_1DispatchResult.html#afc9a9f746c6d2d57a253b4a2c11e805e',1,'proteus::DispatchResult::Ret']]],
+  ['ret_40',['ret',['../structproteus_1_1DispatchResult.html#afc9a9f746c6d2d57a253b4a2c11e805e',1,'proteus::DispatchResult::Ret'],['../classproteus_1_1FuncBase.html#a9f22a8ccf3bcde167855d082bc1645e8',1,'proteus::FuncBase::ret(const Var&lt; T &gt; &amp;RetVal)'],['../classproteus_1_1FuncBase.html#a9b1b7b33a6d5673daaea3ad3b5e525f3',1,'proteus::FuncBase::ret()']]],
   ['rett_41',['RetT',['../structproteus_1_1FnSig_3_01RetT___07ArgT_8_8_8_08_4.html#aaa17e26a7cfecc2fe86430f1145f1572',1,'proteus::FnSig&lt; RetT_(ArgT...)&gt;']]],
   ['retty_42',['RetTy',['../classproteus_1_1MLIRIRFunction.html#ac8bfa25a4b3444df6ef32fabdb82d98d',1,'proteus::MLIRIRFunction']]],
   ['return_5ftype_43',['return_type',['../structproteus_1_1sig__traits_3_01R_07Args_8_8_8_08_4.html#a0431730f8631a1205cbc06488160ad27',1,'proteus::sig_traits&lt; R(Args...)&gt;']]],
