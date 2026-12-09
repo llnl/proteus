@@ -22,3 +22,6 @@ foreach(case pointer_slot nested_holder pointer_array returned_pointer)
     add_test(NAME contextual_use_def.${case} COMMAND contextual_use_def
         ${CMAKE_CURRENT_SOURCE_DIR}/contextual_reachable_storage.ll ${case})
 endforeach()
+
+add_test(NAME contextual_use_def.floating_alias COMMAND contextual_use_def
+    ${CMAKE_CURRENT_SOURCE_DIR}/contextual_use_def.ll floating_alias)

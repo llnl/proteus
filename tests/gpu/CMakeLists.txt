@@ -271,6 +271,7 @@ CREATE_GPU_TEST(lambda-two lambda-two.cpp)
 CREATE_GPU_TEST(shared_array shared_array.cpp)
 CREATE_GPU_TEST(lambda_shared_array_private lambda_shared_array_private.cpp)
 CREATE_GPU_TEST(lambda_published_pointer lambda_published_pointer.cpp)
+CREATE_GPU_TEST(lambda_integer_address lambda_integer_address.cpp)
 CREATE_GPU_TEST(enable_disable enable_disable.cpp)
 CREATE_GPU_TEST(lambda_multiple lambda_multiple.cpp)
 CREATE_GPU_TEST(lambda_def lambda_def.cpp)
@@ -314,8 +315,8 @@ CREATE_GPU_TEST(lambda_unrelated_arithmetic lambda_unrelated_arithmetic.cpp)
 CREATE_GPU_TEST(lambda_arithmetic_argument lambda_arithmetic_argument.cpp)
 foreach(test IN ITEMS lambda_alias_argument lambda_source_history
                       lambda_caller_history
-                      lambda_readonly_plan
-                      lambda_aliasing_memcpy)
+                      lambda_aliasing_memcpy lambda_mapped_stack_symbol
+                      lambda_mapped_stack_float)
     CREATE_GPU_TEST(${test} ${test}.cpp)
     # These regressions use legal whole-object copies. Keep the frontend
     # contract in error mode so future diagnostics cannot silently exclude them.
@@ -324,9 +325,11 @@ foreach(test IN ITEMS lambda_alias_argument lambda_source_history
          "SHELL:-Xclang -plugin-arg-proteus-lambda-checker -Xclang -contract-warn")
     set_property(TARGET ${test}.${lang} PROPERTY COMPILE_OPTIONS "${strict_options}")
 endforeach()
-# These retain deliberate global-publication cases as IR fallback tests.
-# Production builds reject them; the standard test flags use contract-warn.
-foreach(test IN ITEMS lambda_global_callback lambda_pointer_history
+# These deliberately violate the closure-storage or global-publication
+# contract to exercise the IR fallback. Production builds reject them; the
+# standard test flags use contract-warn.
+foreach(test IN ITEMS lambda_readonly_plan lambda_global_callback
+                      lambda_pointer_history
                       lambda_hidden_call_writes lambda_print_context)
     CREATE_GPU_TEST(${test} ${test}.cpp)
 endforeach()

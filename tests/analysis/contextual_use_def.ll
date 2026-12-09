@@ -7,6 +7,36 @@ declare void @opaque_capture(ptr readonly) memory(inaccessiblemem: write)
 
 @unrelated_global = internal global i32 0, align 4
 @device_format = addrspace(4) constant [4 x i8] c"%d\00\00"
+; The host may update a device constant symbol between launches, including
+; with the device address of a mapped automatic closure.
+@host_updated_symbol = addrspace(4) externally_initialized constant ptr null
+
+define internal void @write_host_symbol() {
+  %destination = load ptr, ptr addrspace(4) @host_updated_symbol
+  store i32 1709, ptr %destination, align 4
+  ret void
+}
+
+define amdgpu_kernel void @host_symbol_closure(ptr %body) {
+  call void @write_host_symbol()
+  %observed = load i32, ptr %body, align 4
+  ret void
+}
+
+define internal void @write_encoded_floating_address(double %bits) {
+  %address = bitcast double %bits to i64
+  %destination = inttoptr i64 %address to ptr
+  store i32 1809, ptr %destination, align 4
+  ret void
+}
+
+; A mapped automatic closure can be passed both by reference and as address
+; bits in a separate floating-point kernel argument. These formals may alias.
+define amdgpu_kernel void @floating_alias_closure(ptr %body, double %bits) {
+  call void @write_encoded_floating_address(double %bits)
+  %observed = load i32, ptr %body, align 4
+  ret void
+}
 
 define internal void @write_global(ptr %p) {
   store i32 7, ptr %p, align 4

@@ -1050,7 +1050,44 @@ public:
   // pointee unchanged. Only the oracle's call-write proof may skip a call.
   MemorySSAClobber queryLocation(const MemoryLocation &Location,
                                  Instruction &UseBoundary) {
-    return ClobberOracle->query(Location, UseBoundary);
+    return ClobberOracle->query(
+        Location, UseBoundary,
+        [&](CallBase &CB, const MemoryLocation &Tracked) {
+          // The oracle may inspect calls on either arm of a MemoryPhi. Keep
+          // their graph conditions tied to this function's incoming context.
+          // Conditional provenance scans normally have no complete context of
+          // their own. During the location-wide argument query, use the saved
+          // caller context, but bound tag reachability at this candidate call
+          // so later closure uses cannot make it unresolved.
+          bool HasArgumentTagContext =
+              ArgumentLocation && ArgumentBoundary &&
+              CB.getFunction() == ArgumentBoundary->getFunction() &&
+              UseBoundary.getFunction() == ArgumentBoundary->getFunction();
+          if (CB.getFunction() != UseBoundary.getFunction() ||
+              (Current.ConnectionPath && !HasArgumentTagContext))
+            return ConnectionResult::Unresolved;
+          if (llvm::any_of(PotentialClobbers, [&](const auto &Candidate) {
+                return Candidate.WriteCandidate == &CB;
+              }))
+            return ConnectionResult::Connected;
+          auto Result = ClobberOracle->getConnections(DL).callConnection(
+              CB, Tracked,
+              HasArgumentTagContext ? ArgumentContext : Current.Context,
+              // Bound the connectedness walk at the call being queried. The
+              // original lambda invocation may be later in the block; walking
+              // through it can pull unrelated closure-body uses into the
+              // candidate's disconnection proof.
+              &CB);
+          DEBUG(Logger::logs("proteus-pass")
+                << "[contextual-use] call absent from collection: "
+                << (Result == ConnectionResult::Disconnected
+                        ? "proven disconnected"
+                    : Result == ConnectionResult::Connected
+                        ? "connected through caller bindings"
+                        : "unresolved effects or pointer origins")
+                << "; " << CB << "\n");
+          return Result;
+        });
   }
 
   // Resolve Query.Range exactly when traversal found a pointer denoting its

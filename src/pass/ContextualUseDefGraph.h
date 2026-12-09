@@ -98,6 +98,7 @@ class ContextualUseDefGraph {
                             const ConnectionCallContext *>,
                  std::unique_ptr<ConnectionTags>>
       TagCache;
+  llvm::DenseMap<const llvm::Module *, bool> UnmodeledGlobalStorage;
   static constexpr unsigned MaxWork = 4096;
   static constexpr unsigned MaxDepth = 16;
 
@@ -267,9 +268,13 @@ public:
           if (End && !llvm::isPotentiallyReachable(&I, End))
             continue;
           if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-            if (LI->getType()->isPointerTy() &&
-                !NoAlias(Container, LI->getPointerOperand(), F))
+            if ((LI->getType()->isPointerTy() ||
+                 LI->getType()->isIntegerTy()) &&
+                !NoAlias(Container, LI->getPointerOperand(), F)) {
               Add(LI, ConnectionTags::Pointer | ConnectionTags::Container);
+              if (LI->getType()->isIntegerTy())
+                Result.Unresolved = true; // Encoded pointer bytes may be read.
+            }
           } else if (auto *MT = llvm::dyn_cast<llvm::MemTransferInst>(&I)) {
             if (!NoAlias(Container, MT->getRawSource(), F))
               Add(MT->getRawDest(), ConnectionTags::Container);
@@ -277,6 +282,26 @@ public:
         }
     };
     Add(Root, ConnectionTags::Pointer);
+    // A kernel launch has no device-side caller to relate a pointer argument
+    // to a separate integer argument holding the same address. Search the
+    // bounded use graph of each incoming integer for a pointer reconstruction.
+    // Such an input may alias the tracked closure; tag its uses as a possible
+    // pointer path in this call context. An incomplete scan also creates the
+    // edge: absence of inttoptr on a truncated path is not disconnection.
+    if (auto *A = llvm::dyn_cast<llvm::Argument>(Root);
+        A && A->getType()->isPointerTy() &&
+        (A->getParent()->getCallingConv() == llvm::CallingConv::AMDGPU_KERNEL ||
+         A->getParent()->getCallingConv() == llvm::CallingConv::PTX_Kernel)) {
+      for (llvm::Argument &Other : A->getParent()->args()) {
+        if (!Other.getType()->isIntegerTy())
+          continue;
+        const auto &Uses = tags(&Other, Boundary, Context);
+        if (Uses.Unresolved || llvm::any_of(Uses.Values, [](const auto &Entry) {
+              return llvm::isa<llvm::IntToPtrInst>(Entry.first);
+            }))
+          Add(&Other, ConnectionTags::Pointer);
+      }
+    }
     while (!Pending.empty() && Budget) {
       auto [V, Bits] = Pending.pop_back_val();
       --Budget;
@@ -369,7 +394,10 @@ public:
         if (llvm::isa<llvm::GEPOperator, llvm::BitCastOperator,
                       llvm::AddrSpaceCastOperator>(User) ||
             llvm::isa<llvm::PHINode, llvm::SelectInst, llvm::PtrToIntInst,
-                      llvm::IntToPtrInst>(User)) {
+                      llvm::IntToPtrInst>(User) ||
+            (llvm::isa<llvm::BinaryOperator, llvm::CastInst, llvm::FreezeInst>(
+                 User) &&
+             User->getType()->isIntegerTy())) {
           Add(User, Bits);
         } else if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(User)) {
           if (SI->getValueOperand() == V)
@@ -378,8 +406,11 @@ public:
           if (Bits & ConnectionTags::Container) {
             if (LI->getType()->isPointerTy())
               Add(LI, ConnectionTags::Pointer | ConnectionTags::Container);
-            else
+            else {
+              if (LI->getType()->isIntegerTy())
+                Add(LI, ConnectionTags::Pointer);
               Result.Unresolved = true; // Encoded or aggregate pointer load.
+            }
           }
         } else if (auto *MT = llvm::dyn_cast<llvm::MemTransferInst>(User)) {
           if ((Bits & ConnectionTags::Container) && MT->getRawSource() == V)
@@ -468,6 +499,76 @@ public:
     if (Tags.Calls.contains(&Call))
       return ConnectionResult::Connected;
     if (Tags.Unresolved)
+      return ConnectionResult::Unresolved;
+    // Device globals may retain pointer bytes published by an earlier kernel
+    // or by the host. A write-only global cannot give a hidden call a pointer
+    // to the closure. Follow constant expressions so byte-sized reads count.
+    // Compiler retention tables are not executable reads of the global.
+    auto HasCodeRead = [](const llvm::GlobalVariable &GV) {
+      // A separately compiled utility may read a visible device global even
+      // when this module contains only its publication store. HIP's one-byte
+      // compilation-unit marker is retained solely by llvm.compiler.used;
+      // check its uses below rather than treating it as mutable user storage.
+      bool IsHIPCompilationMarker =
+          GV.getName().starts_with("__hip_cuid_") &&
+          GV.getValueType()->isIntegerTy(8);
+      if (!GV.hasLocalLinkage() && !IsHIPCompilationMarker)
+        return true;
+      llvm::SmallVector<const llvm::Value *, 8> Pending{&GV};
+      llvm::SmallPtrSet<const llvm::Value *, 16> Seen;
+      unsigned Budget = MaxWork;
+      while (!Pending.empty()) {
+        if (!Budget--)
+          return true;
+        const llvm::Value *V = Pending.pop_back_val();
+        if (!Seen.insert(V).second)
+          continue;
+        for (const llvm::Use &Use : V->uses()) {
+          const llvm::User *U = Use.getUser();
+          if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(U);
+              SI && SI->getPointerOperand() == V)
+            continue;
+          if (const auto *MI = llvm::dyn_cast<llvm::MemIntrinsic>(U);
+              MI && MI->getRawDest() == V)
+            continue;
+          if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(U)) {
+            if (CB->isArgOperand(&Use)) {
+              auto *F = CB->getCalledFunction();
+              unsigned ArgNo = CB->getArgOperandNo(&Use);
+              if (F && F->hasLocalLinkage() && !F->isDeclaration() &&
+                  ArgNo < F->arg_size()) {
+                auto *Formal = F->getArg(ArgNo);
+                if (llvm::all_of(Formal->users(), [Formal](const llvm::User *Use) {
+                      auto *Store = llvm::dyn_cast<llvm::StoreInst>(Use);
+                      return Store && Store->getPointerOperand() == Formal;
+                    }))
+                  continue;
+              }
+            }
+          }
+          if (llvm::isa<llvm::Instruction>(U))
+            return true;
+          if (const auto *Global = llvm::dyn_cast<llvm::GlobalVariable>(U);
+              Global && Global->hasAppendingLinkage())
+            continue;
+          Pending.push_back(U);
+        }
+      }
+      return false;
+    };
+    auto [GlobalIt, NewGlobalSummary] =
+        UnmodeledGlobalStorage.try_emplace(Call.getModule(), false);
+    if (NewGlobalSummary)
+      for (const llvm::GlobalVariable &GV : Call.getModule()->globals()) {
+        // Shared-memory globals (AS 3) have block lifetime and cannot retain
+        // a pointer across kernel launches. In-frame stores remain in tags().
+        if (!GV.isConstant() && !GV.hasAppendingLinkage() &&
+            GV.getAddressSpace() != 3 && HasCodeRead(GV)) {
+          GlobalIt->second = true;
+          break;
+        }
+      }
+    if (GlobalIt->second)
       return ConnectionResult::Unresolved;
     // Inspect direct pointer connections even for an opaque callee. Ordinary
     // arguments can also contain pointers supplied before this frame starts;

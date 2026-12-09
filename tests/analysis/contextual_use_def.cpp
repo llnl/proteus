@@ -143,6 +143,32 @@ checkReachableWrite(Module &M, StringRef Name,
           "reachable writer was incorrectly discharged");
 }
 
+static void checkFloatingAlias(Module &M,
+                               std::shared_ptr<MemorySSAClobberOracle> Oracle) {
+  auto *Kernel = M.getFunction("floating_alias_closure");
+  require(Kernel, "missing floating-alias fixture");
+  auto WriterCalls = calls(*Kernel);
+  LoadInst *ClosureLoad = nullptr;
+  for (Instruction &I : Kernel->getEntryBlock())
+    if (auto *LI = dyn_cast<LoadInst>(&I))
+      ClosureLoad = LI;
+  require(WriterCalls.size() == 1 && ClosureLoad,
+          "malformed floating-alias fixture");
+  MemoryLocation Tracked(Kernel->getArg(0), LocationSize::precise(4));
+  auto &Graph = Oracle->getConnections(M.getDataLayout());
+  auto Connection = Graph.callConnection(*WriterCalls.front(), Tracked, nullptr,
+                                         WriterCalls.front());
+  auto Clobber = Oracle->query(
+      Tracked, *ClosureLoad, [&](CallBase &CB, const MemoryLocation &Location) {
+        return Graph.callConnection(CB, Location, nullptr, &CB);
+      });
+  require(Clobber.Kind == MemorySSAClobberKind::Definition &&
+              Clobber.ClobberingInstruction == WriterCalls.front(),
+          "floating-address writer was silently discharged");
+  require(Connection != ConnectionResult::Disconnected,
+          "floating-address argument falsely proved disconnected");
+}
+
 int main(int Argc, char **Argv) {
   require(Argc == 2 || Argc == 3,
           "expected IR filename and optional case name");
@@ -156,7 +182,10 @@ int main(int Argc, char **Argv) {
   require(!verifyModule(*M, &errs()), "invalid test IR");
   auto Oracle = std::make_shared<MemorySSAClobberOracle>();
   if (Argc == 3) {
-    checkReachableWrite(*M, Argv[2], Oracle);
+    if (StringRef(Argv[2]) == "floating_alias")
+      checkFloatingAlias(*M, Oracle);
+    else
+      checkReachableWrite(*M, Argv[2], Oracle);
     return 0;
   }
   auto &Graph = Oracle->getConnections(M->getDataLayout());
@@ -227,11 +256,9 @@ int main(int Argc, char **Argv) {
   require(Graph.callConnection(*OutputCalls.front(), OutputTracked,
                                AliasingContext) == ConnectionResult::Connected,
           "aliasing writer was classified as disconnected");
-  // Graph disconnection is candidate-discovery information. Until the write
-  // proof can use this caller context, retain the oracle's possible clobber.
   require(
-      !unchanged(*OutputHelper, *OutputCalls.back(), Oracle, DisjointContext),
-      "graph disconnection bypassed the independent call-write proof");
+      unchanged(*OutputHelper, *OutputCalls.back(), Oracle, DisjointContext),
+      "collector did not discharge the disconnected call");
   require(
       !unchanged(*OutputHelper, *OutputCalls.back(), Oracle, AliasingContext),
       "collector skipped the connected writer");
@@ -285,7 +312,11 @@ int main(int Argc, char **Argv) {
                                nullptr, AfterAliasingWriter) ==
               ConnectionResult::Connected,
           "writer reached through an aliasing slot was discharged");
-  auto AliasingClobber = Oracle->query(AliasingTracked, *AfterAliasingWriter);
+  auto AliasingClobber =
+      Oracle->query(AliasingTracked, *AfterAliasingWriter,
+                    [&](CallBase &CB, const MemoryLocation &Location) {
+                      return Graph.callConnection(CB, Location, nullptr, &CB);
+                    });
   require(AliasingClobber.Kind == MemorySSAClobberKind::Definition &&
               AliasingClobber.ClobberingInstruction ==
                   AliasingContainerCalls.front(),
@@ -328,5 +359,30 @@ int main(int Argc, char **Argv) {
                                nullptr, DeviceGlobalCalls.back()) ==
               ConnectionResult::Unresolved,
           "broad unresolved context was silently treated as disconnected");
+
+  auto *HostSymbolKernel = M->getFunction("host_symbol_closure");
+  auto HostSymbolCalls = calls(*HostSymbolKernel);
+  LoadInst *HostSymbolLoad = nullptr;
+  for (Instruction &I : HostSymbolKernel->getEntryBlock())
+    if (auto *LI = dyn_cast<LoadInst>(&I))
+      HostSymbolLoad = LI;
+  require(HostSymbolCalls.size() == 1 && HostSymbolLoad,
+          "malformed host-updated symbol fixture");
+  MemoryLocation HostSymbolTracked(HostSymbolKernel->getArg(0),
+                                   LocationSize::precise(4));
+  auto HostSymbolConnection =
+      Graph.callConnection(*HostSymbolCalls.front(), HostSymbolTracked, nullptr,
+                           HostSymbolCalls.front());
+  auto HostSymbolClobber =
+      Oracle->query(HostSymbolTracked, *HostSymbolLoad,
+                    [&](CallBase &CB, const MemoryLocation &Location) {
+                      return Graph.callConnection(CB, Location, nullptr, &CB);
+                    });
+  require(HostSymbolClobber.Kind == MemorySSAClobberKind::Definition &&
+              HostSymbolClobber.ClobberingInstruction ==
+                  HostSymbolCalls.front(),
+          "host-updated constant symbol writer was silently discharged");
+  require(HostSymbolConnection != ConnectionResult::Disconnected,
+          "host-updated constant symbol falsely proved disconnected");
   outs() << "contextual use-def checks passed\n";
 }

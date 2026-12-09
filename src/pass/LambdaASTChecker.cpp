@@ -181,6 +181,34 @@ bool typeContainsLambdaFunctorWrapper(clang::QualType Type, unsigned Depth = 0,
   return false;
 }
 
+// Accept a placement destination only when it is rooted directly in an
+// automatic object. A pointer variable, even a local one, may point to managed
+// or otherwise externally accessible storage.
+bool hasAutomaticPlacementStorage(const clang::Expr *Expr) {
+  Expr = ignoreTransparentExprs(Expr);
+  if (const auto *Address = llvm::dyn_cast_or_null<clang::UnaryOperator>(Expr);
+      Address && Address->getOpcode() == clang::UO_AddrOf)
+    return hasAutomaticPlacementStorage(Address->getSubExpr());
+  if (const auto *Element =
+          llvm::dyn_cast_or_null<clang::ArraySubscriptExpr>(Expr)) {
+    if (Element->getType()->isPointerType())
+      return false;
+    return hasAutomaticPlacementStorage(Element->getBase());
+  }
+  if (const auto *Member = llvm::dyn_cast_or_null<clang::MemberExpr>(Expr)) {
+    if (Member->getType()->isPointerType())
+      return false;
+    return hasAutomaticPlacementStorage(Member->getBase());
+  }
+  const auto *Reference = llvm::dyn_cast_or_null<clang::DeclRefExpr>(Expr);
+  const auto *Variable =
+      Reference ? llvm::dyn_cast<clang::VarDecl>(Reference->getDecl())
+                : nullptr;
+  return Variable && Variable->hasLocalStorage() &&
+         !Variable->getType()->isPointerType() &&
+         !Variable->getType()->isReferenceType();
+}
+
 // Destination of a memory intrinsic, resolved through the implicit void*
 // decay: the pointee type plus the byte offset of the denoted lvalue within
 // its outermost containing object (so &Envelope->Body yields Body's type at
@@ -1002,6 +1030,14 @@ public:
     return true;
   }
 
+  bool VisitCXXNewExpr(clang::CXXNewExpr *New) {
+    if (typeContainsLambdaFunctorWrapper(New->getAllocatedType()) &&
+        (New->getNumPlacementArgs() != 1 ||
+         !hasAutomaticPlacementStorage(New->getPlacementArg(0))))
+      ExternalWrapperConstructions.push_back(New);
+    return true;
+  }
+
   llvm::SmallVector<clang::LambdaExpr *, 16> Lambdas;
   llvm::SmallVector<clang::CXXRecordDecl *, 8> Unions;
   llvm::SmallVector<clang::VarDecl *, 8> GlobalWrapperStorage;
@@ -1014,6 +1050,7 @@ public:
   llvm::SmallVector<clang::FunctionDecl *, 32> Functions;
   llvm::SmallVector<clang::CallExpr *, 16> JitVariableCalls;
   llvm::SmallVector<clang::CallExpr *, 16> RegisterLambdaCalls;
+  llvm::SmallVector<clang::CXXNewExpr *, 8> ExternalWrapperConstructions;
   llvm::DenseSet<const clang::LambdaExpr *> DirectlyRegisteredLambdas;
   llvm::DenseSet<unsigned> DirectlyRegisteredLambdaLocations;
   llvm::DenseSet<const clang::CXXRecordDecl *> RegisteredLambdaTypes;
@@ -1120,6 +1157,14 @@ public:
         ContractLevel,
         "a registered lambda cannot be a member of a union; union storage "
         "reuse defeats the specialization analysis");
+    const unsigned ExternalWrapperConstruction = Diagnostics.getCustomDiagID(
+        ContractLevel,
+        "a registered lambda cannot be constructed in storage whose "
+        "automatic lifetime cannot be established");
+
+    for (const clang::CXXNewExpr *New : Visitor.ExternalWrapperConstructions)
+      Diagnostics.Report(New->getExprLoc(), ExternalWrapperConstruction)
+          << New->getSourceRange();
 
     for (const clang::CXXRecordDecl *Union : Visitor.Unions)
       for (const clang::FieldDecl *Field : Union->fields())
