@@ -153,8 +153,6 @@ Public Member Functions</h2></td></tr>
 <tr class="separator:a6c52a138c715a3dde624a09f0bdc6cd3"><td class="memSeparator" colspan="2">&#160;</td></tr>
 <tr class="memitem:a0aa6a76d20a4cf69c52036e846a5fa96" id="r_a0aa6a76d20a4cf69c52036e846a5fa96"><td class="memItemLeft" align="right" valign="top">MemoryBufferRef&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classproteus_1_1JitEngineDevice.html#a0aa6a76d20a4cf69c52036e846a5fa96">getBitcode</a> (<a class="el" href="classproteus_1_1JITKernelInfo.html">JITKernelInfo</a> &amp;KernelInfo)</td></tr>
 <tr class="separator:a0aa6a76d20a4cf69c52036e846a5fa96"><td class="memSeparator" colspan="2">&#160;</td></tr>
-<tr class="memitem:a0fb0bfbee183937fbfb7f8699546d96b" id="r_a0fb0bfbee183937fbfb7f8699546d96b"><td class="memItemLeft" align="right" valign="top">void&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classproteus_1_1JitEngineDevice.html#a0fb0bfbee183937fbfb7f8699546d96b">getLambdaJitValues</a> (SmallVector&lt; uint64_t &gt; &amp;LambdaCalleeInfo, <a class="el" href="namespaceproteus.html#accc9ef5a2f5a2a91475485e819884dc3">LambdaCallsiteRuntimeConstantsMap</a> &amp;LambdaJitValuesMap)</td></tr>
-<tr class="separator:a0fb0bfbee183937fbfb7f8699546d96b"><td class="memSeparator" colspan="2">&#160;</td></tr>
 <tr class="memitem:aec5a9f5d4b149c2c14f5beed41955726" id="r_aec5a9f5d4b149c2c14f5beed41955726"><td class="memItemLeft" align="right" valign="top">void&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classproteus_1_1JitEngineDevice.html#aec5a9f5d4b149c2c14f5beed41955726">registerVar</a> (void *Handle, const char *<a class="el" href="CompilerInterfaceDevice_8cpp.html#a1a4618c8004b4da1674fb7ca1ab97ceb">VarName</a>, const void *<a class="el" href="CompilerInterfaceDevice_8cpp.html#aa6b30853208e3214bf4c430a2b5d3e0b">HostAddr</a>, uint64_t <a class="el" href="CompilerInterfaceDevice_8cpp.html#a9c3d834ad719f73a16952469d5c69e15">VarSize</a>)</td></tr>
 <tr class="separator:aec5a9f5d4b149c2c14f5beed41955726"><td class="memSeparator" colspan="2">&#160;</td></tr>
 <tr class="memitem:ada6a5a3d1af0b8221733a0200147bffe" id="r_ada6a5a3d1af0b8221733a0200147bffe"><td class="memItemLeft" align="right" valign="top">void&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classproteus_1_1JitEngineDevice.html#ada6a5a3d1af0b8221733a0200147bffe">registerLinkedBinary</a> (void *Handle, <a class="el" href="structproteus_1_1FatbinWrapperT.html">FatbinWrapperT</a> *<a class="el" href="CompilerInterfaceDevice_8cpp.html#a17544764fbe964ccf1caefeae9ea2796">FatbinWrapper</a>, const char *<a class="el" href="CompilerInterfaceDevice_8cpp.html#a0022f31fc93de5b9630dddd9d875c2c4">ModuleId</a>)</td></tr>
@@ -599,44 +597,6 @@ template&lt;typename ImplT &gt; </div>
           <td class="paramtype">const void *&#160;</td>
           <td class="paramname"><em>Func</em></td><td>)</td>
           <td></td>
-        </tr>
-      </table>
-  </td>
-  <td class="mlabels-right">
-<span class="mlabels"><span class="mlabel">inline</span></span>  </td>
-  </tr>
-</table>
-</div><div class="memdoc">
-
-</div>
-</div>
-<a id="a0fb0bfbee183937fbfb7f8699546d96b" name="a0fb0bfbee183937fbfb7f8699546d96b"></a>
-<h2 class="memtitle"><span class="permalink"><a href="#a0fb0bfbee183937fbfb7f8699546d96b">&#9670;&#160;</a></span>getLambdaJitValues()</h2>
-
-<div class="memitem">
-<div class="memproto">
-<div class="memtemplate">
-template&lt;typename ImplT &gt; </div>
-<table class="mlabels">
-  <tr>
-  <td class="mlabels-left">
-      <table class="memname">
-        <tr>
-          <td class="memname">void <a class="el" href="classproteus_1_1JitEngineDevice.html">proteus::JitEngineDevice</a>&lt; ImplT &gt;::getLambdaJitValues </td>
-          <td>(</td>
-          <td class="paramtype">SmallVector&lt; uint64_t &gt; &amp;&#160;</td>
-          <td class="paramname"><em>LambdaCalleeInfo</em>, </td>
-        </tr>
-        <tr>
-          <td class="paramkey"></td>
-          <td></td>
-          <td class="paramtype"><a class="el" href="namespaceproteus.html#accc9ef5a2f5a2a91475485e819884dc3">LambdaCallsiteRuntimeConstantsMap</a> &amp;&#160;</td>
-          <td class="paramname"><em>LambdaJitValuesMap</em>&#160;</td>
-        </tr>
-        <tr>
-          <td></td>
-          <td>)</td>
-          <td></td><td></td>
         </tr>
       </table>
   </td>
