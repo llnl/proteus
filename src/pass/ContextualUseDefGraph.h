@@ -9,6 +9,7 @@
 #include <llvm/Analysis/MemoryLocation.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CallingConv.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Operator.h>
@@ -384,6 +385,16 @@ public:
           else
             Result.Unresolved = true;
         }
+      // LLVM does not maintain use lists for ConstantData (including
+      // ConstantInt). A constant can enter this worklist through a caller
+      // binding while following pointer-to-integer flows; asking for its
+      // uses asserts in LLVM builds with assertions enabled. We cannot prove
+      // that such a value has no relevant users, so stop this path as
+      // unresolved instead of treating it as disconnected.
+      if (llvm::isa<llvm::ConstantData>(V)) {
+        Result.Unresolved = true;
+        continue;
+      }
       for (llvm::Use &U : V->uses()) {
         if (!Budget) {
           Result.Unresolved = true;

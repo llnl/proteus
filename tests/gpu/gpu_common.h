@@ -59,7 +59,7 @@
 template <class F>
 __device__ std::uintptr_t
 gpuFirstKernelArgumentAddress([[maybe_unused]] F &Body) {
-#if PROTEUS_ENABLE_HIP
+#if PROTEUS_ENABLE_HIP && defined(__HIP_DEVICE_COMPILE__)
   // HIP exposes the raw kernel argument area, so this value has no SSA edge
   // from the typed formal parameter.
   auto *Args = __builtin_amdgcn_kernarg_segment_ptr();
@@ -67,7 +67,8 @@ gpuFirstKernelArgumentAddress([[maybe_unused]] F &Body) {
   auto *Words = __builtin_bit_cast(const ArgWord *, Args);
   return Words[0];
 #else
-  // CUDA has no corresponding source-level argument-area builtin.
+  // CUDA has no corresponding source-level argument-area builtin. The HIP
+  // host compilation also needs an ordinary definition of this template.
   return reinterpret_cast<std::uintptr_t>(&Body);
 #endif
 }
