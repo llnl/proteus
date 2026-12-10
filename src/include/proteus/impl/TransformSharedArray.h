@@ -15,6 +15,7 @@
 #include "proteus/impl/Logger.h"
 #include "proteus/impl/Utils.h"
 
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/IRBuilder.h>
@@ -32,9 +33,10 @@ public:
       std::string DemangledName = llvm::demangle(Func.getName().str());
       StringRef StrRef{DemangledName};
       if (StrRef.contains("proteus::shared_array")) {
-        // Use a while loop to delete while iterating.
-        while (!Func.user_empty()) {
-          User *Usr = *Func.user_begin();
+        // A declined closure specialization can leave N dynamic. Keep those
+        // calls to the existing MAXN-sized implementation, while specializing
+        // other calls whose sizes are known.
+        for (User *Usr : make_early_inc_range(Func.users())) {
           if (!isa<CallBase>(Usr))
             reportFatalError("Expected call user");
 
@@ -42,8 +44,14 @@ public:
           assert(CB->arg_size() == 2 && "Expected 2 arguments: N and sizeof");
           int64_t N;
           int64_t Sizeof;
-          if (!getConstantValue(CB->getArgOperand(0), N, M.getDataLayout()))
-            reportFatalError("Expected constant N argument");
+          if (!getConstantValue(CB->getArgOperand(0), N, M.getDataLayout())) {
+            if (Func.isDeclaration())
+              reportFatalError(
+                  "Dynamic shared array has no fallback definition");
+            if (Config::get().traceSpecializations())
+              Logger::trace("[SharedArray] Retain fallback for dynamic size\n");
+            continue;
+          }
           if (!getConstantValue(CB->getArgOperand(1), Sizeof,
                                 M.getDataLayout()))
             reportFatalError("Expected constant Sizeof argument");
