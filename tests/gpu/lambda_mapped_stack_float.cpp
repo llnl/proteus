@@ -14,18 +14,6 @@
 #include <cstdio>
 #include <proteus/JitInterface.h>
 
-#if PROTEUS_ENABLE_HIP
-#define registerHost(Ptr, Size)                                                \
-  hipHostRegister(Ptr, Size, hipHostRegisterMapped)
-#define getDevicePointer(Out, Ptr) hipHostGetDevicePointer(Out, Ptr, 0)
-#define unregisterHost(Ptr) hipHostUnregister(Ptr)
-#else
-#define registerHost(Ptr, Size)                                                \
-  cudaHostRegister(Ptr, Size, cudaHostRegisterMapped)
-#define getDevicePointer(Out, Ptr) cudaHostGetDevicePointer(Out, Ptr, 0)
-#define unregisterHost(Ptr) cudaHostUnregister(Ptr)
-#endif
-
 template <class F>
 __device__ __attribute__((noinline)) void overwrite(double AddressBits) {
   static_assert(sizeof(F) == sizeof(int));
@@ -56,8 +44,8 @@ int main() {
   F *Body = nullptr;
   void *DeviceAddress = nullptr;
   void *ResultStorage = nullptr;
-  gpuErrCheck(registerHost(&Local, sizeof(Local)));
-  gpuErrCheck(getDevicePointer(&DeviceAddress, &Local));
+  gpuErrCheck(gpuHostRegister(&Local, sizeof(Local), gpuHostRegisterMapped));
+  gpuErrCheck(gpuHostGetDevicePointer(&DeviceAddress, &Local, 0));
   Body = static_cast<F *>(DeviceAddress);
   gpuErrCheck(gpuMalloc(&ResultStorage, sizeof(int)));
   int *Result = static_cast<int *>(ResultStorage);
@@ -70,7 +58,7 @@ int main() {
                         gpuMemcpyDeviceToHost));
   printf("mapped stack float overwrite %d\n", HostResult);
   gpuErrCheck(gpuFree(Result));
-  gpuErrCheck(unregisterHost(&Local));
+  gpuErrCheck(gpuHostUnregister(&Local));
 }
 
 // SPEC-NOT: [LambdaSpec] Replacing slot 0 with i32 1801

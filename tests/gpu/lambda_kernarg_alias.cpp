@@ -5,9 +5,9 @@
 // RUN: rm -rf "%t.$$.proteus"
 // clang-format on
 
-// The kernel reads its first pointer argument from the target's explicit
-// argument area and passes its integer bits to a device helper. That read has
-// no SSA edge from the ordinary pointer formal.
+// On HIP, the kernel reads its first pointer argument from the explicit
+// argument area, with no SSA edge from the formal. CUDA uses the formal's
+// address because it has no corresponding source-level argument-area builtin.
 #include "gpu_common.h"
 #include <cstdint>
 #include <cstdio>
@@ -24,10 +24,7 @@ __device__ __attribute__((noinline)) void overwrite(std::uintptr_t Address) {
 
 template <class F>
 __global__ __attribute__((annotate("jit"))) void invoke(F &Body, int *Result) {
-  auto *Args = __builtin_amdgcn_kernarg_segment_ptr();
-  using ArgWord = unsigned long long __attribute__((address_space(4)));
-  auto *Words = __builtin_bit_cast(const ArgWord *, Args);
-  overwrite<F>(Words[0]);
+  overwrite<F>(gpuFirstKernelArgumentAddress(Body));
   *Result = Body();
 }
 

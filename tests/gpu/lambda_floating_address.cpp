@@ -41,7 +41,8 @@ int main() {
   gpuErrCheck(gpuMallocManaged(&Body, sizeof(F)));
   gpuErrCheck(gpuMallocManaged(&Result, sizeof(int)));
   new (Body) F(Initial);
-  auto Bits = __builtin_bit_cast(double, reinterpret_cast<std::uintptr_t>(Body));
+  auto Bits =
+      __builtin_bit_cast(double, reinterpret_cast<std::uintptr_t>(Body));
   invoke<<<1, 1>>>(*Body, Bits, Result);
   gpuErrCheck(gpuDeviceSynchronize());
   printf("floating address overwrite %d\n", *Result);

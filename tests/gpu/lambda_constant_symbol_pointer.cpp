@@ -12,14 +12,6 @@
 #include <new>
 #include <proteus/JitInterface.h>
 
-#if PROTEUS_ENABLE_HIP
-#define copyToSymbol(Symbol, Source, Size)                                    \
-  hipMemcpyToSymbol(HIP_SYMBOL(Symbol), Source, Size)
-#else
-#define copyToSymbol(Symbol, Source, Size)                                    \
-  cudaMemcpyToSymbol(Symbol, Source, Size)
-#endif
-
 __device__ __constant__ void *Destination;
 template <class F> __device__ __attribute__((noinline)) void overwrite() {
   static_assert(sizeof(F) == sizeof(int));
@@ -46,7 +38,7 @@ int main() {
   gpuErrCheck(gpuMallocManaged(&Body, sizeof(F)));
   gpuErrCheck(gpuMallocManaged(&Result, sizeof(int)));
   new (Body) F(Initial);
-  gpuErrCheck(copyToSymbol(Destination, &Body, sizeof(Body)));
+  gpuErrCheck(gpuMemcpyToSymbol(Destination, &Body, sizeof(Body)));
   invoke<<<1, 1>>>(*Body, Result);
   gpuErrCheck(gpuDeviceSynchronize());
   printf("constant symbol overwrite %d\n", *Result);

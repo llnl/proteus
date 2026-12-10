@@ -17,12 +17,14 @@
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -347,23 +349,32 @@ class WrapperPointerTypeVisitor
     : public clang::RecursiveASTVisitor<WrapperPointerTypeVisitor> {
 public:
   explicit WrapperPointerTypeVisitor(
-      const llvm::DenseSet<const clang::VarDecl *> *Aliases = nullptr)
-      : Aliases(Aliases) {}
+      const llvm::DenseSet<const clang::VarDecl *> *Aliases = nullptr,
+      std::function<bool(const clang::CallExpr *)> ReturnsPointerBits = {},
+      bool TaggedThis = false)
+      : Aliases(Aliases), ReturnsPointerBits(std::move(ReturnsPointerBits)),
+        TaggedThis(TaggedThis) {}
 
   bool TraverseStmt(clang::Stmt *Statement) {
     // Publication tracks pointer values, not all computations that consume a
     // pointer. Keep explicit pointer-to-integer casts so address encoding does
-    // not hide publication, but stop at scalar loads, calls and comparisons.
+    // not hide publication. Scalar calls use their return provenance below;
+    // scalar loads and comparisons do not carry the address value.
     if (Aliases) {
       if (const auto *Expression =
               llvm::dyn_cast_or_null<clang::Expr>(Statement)) {
         clang::QualType Type = Expression->getType();
         bool Scalar = !Type->isPointerType() && !Type->isRecordType() &&
                       !Type->isArrayType();
+        if (Scalar && llvm::isa<clang::CallExpr>(Expression)) {
+          if (ReturnsPointerBits)
+            Found |=
+                ReturnsPointerBits(llvm::cast<clang::CallExpr>(Expression));
+          return !Found;
+        }
         if (Type->isBooleanType() ||
             llvm::isa<clang::UnaryExprOrTypeTraitExpr>(Expression) ||
-            (Scalar && (llvm::isa<clang::CallExpr>(Expression) ||
-                        llvm::isa<clang::MemberExpr>(Expression) ||
+            (Scalar && (llvm::isa<clang::MemberExpr>(Expression) ||
                         llvm::isa<clang::ArraySubscriptExpr>(Expression))))
           return true;
         if (const auto *Unary =
@@ -395,6 +406,11 @@ public:
     return !Found;
   }
 
+  bool VisitCXXThisExpr(clang::CXXThisExpr *) {
+    Found |= TaggedThis;
+    return !Found;
+  }
+
   bool VisitExpr(clang::Expr *Expression) {
     clang::QualType Type = Expression->getType();
     Found |= Type->isPointerType() &&
@@ -406,13 +422,18 @@ public:
 
 private:
   const llvm::DenseSet<const clang::VarDecl *> *Aliases;
+  std::function<bool(const clang::CallExpr *)> ReturnsPointerBits;
+  bool TaggedThis;
   bool Found = false;
 };
 
 bool expressionContainsWrapperPointer(
     const clang::Expr *Expression,
-    const llvm::DenseSet<const clang::VarDecl *> *Aliases = nullptr) {
-  WrapperPointerTypeVisitor Visitor(Aliases);
+    const llvm::DenseSet<const clang::VarDecl *> *Aliases = nullptr,
+    std::function<bool(const clang::CallExpr *)> ReturnsPointerBits = {},
+    bool TaggedThis = false) {
+  WrapperPointerTypeVisitor Visitor(Aliases, std::move(ReturnsPointerBits),
+                                    TaggedThis);
   Visitor.TraverseStmt(const_cast<clang::Expr *>(Expression));
   return Visitor.found();
 }
@@ -495,6 +516,110 @@ bool referencesGlobalStorage(
   return GlobalAliases &&
          (FollowPointer || Variable->getType()->isReferenceType()) &&
          GlobalAliases->contains(Variable->getCanonicalDecl());
+}
+
+bool isMemoryCopy(const clang::CallExpr *Call) {
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee)
+    return false;
+  std::string QualifiedName = Callee->getQualifiedNameAsString();
+  llvm::StringRef Name(QualifiedName);
+  return Call->getNumArgs() >= 3 &&
+         (Name == "memcpy" || Name == "memmove" || Name == "__builtin_memcpy" ||
+          Name == "__builtin_memmove" || Name == "__builtin_memcpy_inline" ||
+          Name == "std::memcpy" || Name == "std::memmove");
+}
+
+bool isRuntimeCopy(llvm::StringRef Name) {
+  return Name == "cudaMemcpy" || Name == "cudaMemcpyAsync" ||
+         Name == "hipMemcpy" || Name == "hipMemcpyAsync";
+}
+
+bool isSymbolCopy(llvm::StringRef Name) {
+  return Name == "cudaMemcpyToSymbol" || Name == "cudaMemcpyToSymbolAsync" ||
+         Name == "hipMemcpyToSymbol" || Name == "hipMemcpyToSymbolAsync";
+}
+
+bool isMappedPointerQuery(llvm::StringRef Name) {
+  return Name == "cudaHostGetDevicePointer" ||
+         Name == "hipHostGetDevicePointer";
+}
+
+bool copyPublishesWrapperData(
+    const clang::CallExpr *Call,
+    const llvm::DenseSet<const clang::VarDecl *> &Sources,
+    const llvm::DenseSet<const clang::VarDecl *> &GlobalAliases,
+    std::function<bool(const clang::CallExpr *)> ReturnsPointerBits = {}) {
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee || Call->getNumArgs() < 2)
+    return false;
+  std::string QualifiedName = Callee->getQualifiedNameAsString();
+  llvm::StringRef Name(QualifiedName);
+  bool ToSymbol = Call->getNumArgs() >= 3 && isSymbolCopy(Name);
+  bool OrdinaryCopy = Call->getNumArgs() >= 4 && isRuntimeCopy(Name);
+  bool MemoryCopy = isMemoryCopy(Call);
+  bool MappedPointer = Call->getNumArgs() >= 3 && isMappedPointerQuery(Name);
+  if (!ToSymbol && !OrdinaryCopy && !MemoryCopy && !MappedPointer)
+    return false;
+  bool KnownCopyToHost = false;
+  if (OrdinaryCopy && Call->getNumArgs() >= 4) {
+    const auto *Kind = llvm::dyn_cast_or_null<clang::DeclRefExpr>(
+        ignoreTransparentExprs(Call->getArg(3)));
+    if (const auto *Enumerator =
+            Kind ? llvm::dyn_cast<clang::EnumConstantDecl>(Kind->getDecl())
+                 : nullptr) {
+      llvm::StringRef Direction = Enumerator->getName();
+      KnownCopyToHost = Direction == "cudaMemcpyHostToHost" ||
+                        Direction == "cudaMemcpyDeviceToHost" ||
+                        Direction == "hipMemcpyHostToHost" ||
+                        Direction == "hipMemcpyDeviceToHost";
+    }
+  }
+  bool GlobalDestination =
+      referencesGlobalStorage(Call->getArg(0), &GlobalAliases, true);
+  return (ToSymbol ||
+          (OrdinaryCopy && (!KnownCopyToHost || GlobalDestination)) ||
+          ((MemoryCopy || MappedPointer) && GlobalDestination)) &&
+         expressionContainsWrapperPointer(Call->getArg(1), &Sources,
+                                          std::move(ReturnsPointerBits));
+}
+
+bool hasModeledPublicationBehavior(const clang::CallExpr *Call) {
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee)
+    return false;
+  if (Callee->hasAttr<clang::ConstAttr>() || Callee->hasAttr<clang::PureAttr>())
+    return true;
+  std::string QualifiedName = Callee->getQualifiedNameAsString();
+  llvm::StringRef Name(QualifiedName);
+  // The marker observes an address; host registration maps an object but does
+  // not publish its pointer into user-visible device storage. Copy operations
+  // are handled by copyPublishesWrapperData and local transfer edges.
+  return (Name == "__proteus_take_address" && Call->getNumArgs() == 1) ||
+         isMemoryCopy(Call) ||
+         (Call->getNumArgs() >= 3 &&
+          (Name == "memset" || Name == "__builtin_memset" ||
+           Name == "__builtin_memset_inline" || isSymbolCopy(Name) ||
+           Name == "cudaHostRegister" || Name == "hipHostRegister" ||
+           isMappedPointerQuery(Name))) ||
+         (Call->getNumArgs() >= 4 && isRuntimeCopy(Name)) ||
+         (Call->getNumArgs() >= 1 &&
+          (Name == "cudaHostUnregister" || Name == "hipHostUnregister"));
+}
+
+bool returnsRuntimeStatus(const clang::CallExpr *Call) {
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee)
+    return false;
+  std::string QualifiedName = Callee->getQualifiedNameAsString();
+  llvm::StringRef Name(QualifiedName);
+  return (Call->getNumArgs() >= 3 &&
+          (Name == "cudaHostRegister" || Name == "hipHostRegister" ||
+           Name == "cudaHostGetDevicePointer" ||
+           Name == "hipHostGetDevicePointer" || isSymbolCopy(Name))) ||
+         (Call->getNumArgs() >= 4 && isRuntimeCopy(Name)) ||
+         (Call->getNumArgs() >= 1 &&
+          (Name == "cudaHostUnregister" || Name == "hipHostUnregister"));
 }
 
 struct ParameterEffects {
@@ -924,6 +1049,248 @@ private:
   llvm::SmallVectorImpl<clang::SourceRange> &Mutations;
 };
 
+// Follow only the data that can publish a registered closure pointer. The
+// ordinary AST walk identifies typed sources; this walk supplies the missing
+// local memory-copy and caller-to-formal edges for erased helper parameters.
+struct VariableTransfer {
+  const clang::VarDecl *Destination;
+  const clang::Expr *Source;
+};
+
+class ReferencedVariables
+    : public clang::RecursiveASTVisitor<ReferencedVariables> {
+public:
+  bool VisitDeclRefExpr(clang::DeclRefExpr *Reference) {
+    if (const auto *Variable =
+            llvm::dyn_cast<clang::VarDecl>(Reference->getDecl()))
+      Values.insert(Variable->getCanonicalDecl());
+    return true;
+  }
+
+  llvm::SmallPtrSet<const clang::VarDecl *, 8> Values;
+};
+
+template <typename CarriesData>
+void closeVariableTransfers(llvm::ArrayRef<VariableTransfer> Transfers,
+                            llvm::DenseSet<const clang::VarDecl *> &Tags,
+                            CarriesData Carries) {
+  llvm::DenseMap<const clang::VarDecl *, llvm::SmallVector<unsigned, 4>> Uses;
+  llvm::SmallVector<const clang::VarDecl *, 32> Pending;
+  for (const clang::VarDecl *Variable : Tags)
+    Pending.push_back(Variable);
+  auto Add = [&](const clang::VarDecl *Variable) {
+    Variable = Variable->getCanonicalDecl();
+    if (Tags.insert(Variable).second)
+      Pending.push_back(Variable);
+  };
+  for (unsigned I = 0; I < Transfers.size(); ++I) {
+    ReferencedVariables References;
+    References.TraverseStmt(const_cast<clang::Expr *>(Transfers[I].Source));
+    for (const clang::VarDecl *Variable : References.Values)
+      Uses[Variable].push_back(I);
+    if (Carries(Transfers[I].Source, Tags))
+      Add(Transfers[I].Destination);
+  }
+  while (!Pending.empty()) {
+    const clang::VarDecl *Variable = Pending.pop_back_val();
+    for (unsigned I : Uses.lookup(Variable))
+      if (Carries(Transfers[I].Source, Tags))
+        Add(Transfers[I].Destination);
+  }
+}
+
+class PublicationFlowStatements
+    : public clang::RecursiveASTVisitor<PublicationFlowStatements> {
+public:
+  bool VisitVarDecl(clang::VarDecl *Variable) {
+    if (Variable->hasInit())
+      Initializers.push_back(Variable);
+    return true;
+  }
+  bool VisitBinaryOperator(clang::BinaryOperator *Operator) {
+    if (Operator->isAssignmentOp())
+      Assignments.push_back(Operator);
+    return true;
+  }
+  bool VisitCallExpr(clang::CallExpr *Call) {
+    Calls.push_back(Call);
+    return true;
+  }
+  bool VisitReturnStmt(clang::ReturnStmt *Return) {
+    Returns.push_back(Return);
+    return true;
+  }
+
+  llvm::SmallVector<const clang::VarDecl *, 16> Initializers;
+  llvm::SmallVector<const clang::BinaryOperator *, 16> Assignments;
+  llvm::SmallVector<const clang::CallExpr *, 16> Calls;
+  llvm::SmallVector<const clang::ReturnStmt *, 4> Returns;
+};
+
+struct ActivePublicationFunction {
+  llvm::SmallPtrSetImpl<const clang::FunctionDecl *> &Functions;
+  const clang::FunctionDecl *Function;
+
+  ~ActivePublicationFunction() { Functions.erase(Function); }
+};
+
+class PublicationFlow {
+public:
+  bool unresolvedCall() const { return UnresolvedCall; }
+
+  const clang::Expr *
+  find(const clang::FunctionDecl *Function,
+       llvm::DenseSet<const clang::VarDecl *> Tags,
+       llvm::DenseSet<const clang::VarDecl *> GlobalAliases) {
+    const clang::FunctionDecl *Definition = Function->getDefinition();
+    if (!Definition || !Definition->hasBody() ||
+        !Active.insert(Definition->getCanonicalDecl()).second)
+      return nullptr;
+    ActivePublicationFunction ClearActive{Active,
+                                          Definition->getCanonicalDecl()};
+    PublicationFlowStatements Statements;
+    Statements.TraverseStmt(const_cast<clang::Stmt *>(Definition->getBody()));
+    auto Transfers = collectTransfers(Statements);
+    closeVariableTransfers(
+        Transfers, Tags, [this](const clang::Expr *Source, const auto &Known) {
+          return carries(Source, Known);
+        });
+
+    for (const clang::BinaryOperator *Assignment : Statements.Assignments)
+      if (referencesGlobalStorage(Assignment->getLHS(), &GlobalAliases) &&
+          carries(Assignment->getRHS(), Tags))
+        return Assignment;
+    for (const clang::CallExpr *Call : Statements.Calls) {
+      if (copyPublishesWrapperData(
+              Call, Tags, GlobalAliases,
+              [this, &Tags](const clang::CallExpr *Result) {
+                return callReturnsPointerBits(Result, Tags);
+              }))
+        return Call;
+      const clang::FunctionDecl *Callee = Call->getDirectCallee();
+      if (!Callee || !Callee->hasBody()) {
+        if (hasModeledPublicationBehavior(Call))
+          continue;
+        for (const clang::Expr *Argument : Call->arguments())
+          if (carries(Argument, Tags)) {
+            UnresolvedCall = true;
+            return Call;
+          }
+        continue;
+      }
+      llvm::DenseSet<const clang::VarDecl *> Incoming;
+      llvm::DenseSet<const clang::VarDecl *> IncomingGlobals = GlobalAliases;
+      unsigned Count = std::min(Call->getNumArgs(), Callee->getNumParams());
+      for (unsigned I = 0; I < Count; ++I) {
+        const clang::ParmVarDecl *Formal = Callee->getParamDecl(I);
+        if (referencesGlobalStorage(Call->getArg(I), &GlobalAliases, true))
+          IncomingGlobals.insert(Formal->getCanonicalDecl());
+        // Typed formals are handled by the direct checker in their own body.
+        if (!typeContainsLambdaFunctorWrapper(Formal->getType(), 0, true) &&
+            carries(Call->getArg(I), Tags))
+          Incoming.insert(Formal->getCanonicalDecl());
+      }
+      if (!Incoming.empty() &&
+          find(Callee, std::move(Incoming), std::move(IncomingGlobals)))
+        return Call;
+    }
+    return nullptr;
+  }
+
+private:
+  static llvm::SmallVector<VariableTransfer, 16>
+  collectTransfers(const PublicationFlowStatements &Statements) {
+    llvm::SmallVector<VariableTransfer, 16> Transfers;
+    for (const clang::VarDecl *Variable : Statements.Initializers)
+      Transfers.push_back({Variable, Variable->getInit()});
+    for (const clang::BinaryOperator *Assignment : Statements.Assignments)
+      if (const clang::VarDecl *Destination =
+              storageVariable(Assignment->getLHS()))
+        Transfers.push_back({Destination, Assignment->getRHS()});
+    for (const clang::CallExpr *Call : Statements.Calls) {
+      const clang::FunctionDecl *Callee = Call->getDirectCallee();
+      bool TransfersPointer =
+          isMemoryCopy(Call) ||
+          (Callee && isMappedPointerQuery(Callee->getQualifiedNameAsString()));
+      if (!TransfersPointer || Call->getNumArgs() < 2)
+        continue;
+      if (const clang::VarDecl *Destination = storageVariable(Call->getArg(0)))
+        Transfers.push_back({Destination, Call->getArg(1)});
+    }
+    return Transfers;
+  }
+
+  bool carries(const clang::Expr *Expression,
+               const llvm::DenseSet<const clang::VarDecl *> &Tags,
+               bool TaggedThis = false) {
+    return expressionContainsWrapperPointer(
+        Expression, &Tags,
+        [this, &Tags, TaggedThis](const clang::CallExpr *Call) {
+          return callReturnsPointerBits(Call, Tags, TaggedThis);
+        },
+        TaggedThis);
+  }
+
+  bool callReturnsPointerBits(
+      const clang::CallExpr *Call,
+      const llvm::DenseSet<const clang::VarDecl *> &CallerTags,
+      bool CallerThisTagged = false) {
+    // These modeled runtime APIs report an error code; address transfer, if
+    // any, occurs through their output arguments and is handled separately.
+    if (returnsRuntimeStatus(Call))
+      return false;
+    const clang::FunctionDecl *Callee = Call->getDirectCallee();
+    llvm::DenseSet<const clang::VarDecl *> Tags;
+    bool TaggedThis = false;
+    unsigned FirstExplicitArgument = 0;
+    if (const auto *Operator = llvm::dyn_cast<clang::CXXOperatorCallExpr>(Call);
+        Operator && llvm::isa_and_nonnull<clang::CXXMethodDecl>(Callee) &&
+        Operator->getNumArgs()) {
+      TaggedThis = carries(Operator->getArg(0), CallerTags, CallerThisTagged);
+      FirstExplicitArgument = 1;
+    } else if (const auto *Member =
+                   llvm::dyn_cast<clang::CXXMemberCallExpr>(Call)) {
+      TaggedThis = carries(Member->getImplicitObjectArgument(), CallerTags,
+                           CallerThisTagged);
+    }
+    for (unsigned I = FirstExplicitArgument; I < Call->getNumArgs(); ++I) {
+      if (!carries(Call->getArg(I), CallerTags, CallerThisTagged))
+        continue;
+      unsigned FormalIndex = I - FirstExplicitArgument;
+      if (!Callee || FormalIndex >= Callee->getNumParams())
+        return true; // An unknown return may contain the address bits.
+      Tags.insert(Callee->getParamDecl(FormalIndex)->getCanonicalDecl());
+    }
+    if (Tags.empty() && !TaggedThis)
+      return false;
+    if (!Callee)
+      return true;
+    const clang::FunctionDecl *Definition = Callee->getDefinition();
+    if (!Definition || !Definition->hasBody() ||
+        !ReturnActive.insert(Definition->getCanonicalDecl()).second)
+      return true;
+    ActivePublicationFunction ClearActive{ReturnActive,
+                                          Definition->getCanonicalDecl()};
+    PublicationFlowStatements Statements;
+    Statements.TraverseStmt(const_cast<clang::Stmt *>(Definition->getBody()));
+    auto Transfers = collectTransfers(Statements);
+    closeVariableTransfers(
+        Transfers, Tags,
+        [this, TaggedThis](const clang::Expr *Source, const auto &Known) {
+          return carries(Source, Known, TaggedThis);
+        });
+    for (const clang::ReturnStmt *Return : Statements.Returns)
+      if (const clang::Expr *Result = Return->getRetValue())
+        if (carries(Result, Tags, TaggedThis))
+          return true;
+    return false;
+  }
+
+  llvm::SmallPtrSet<const clang::FunctionDecl *, 8> Active;
+  llvm::SmallPtrSet<const clang::FunctionDecl *, 8> ReturnActive;
+  bool UnresolvedCall = false;
+};
+
 class LambdaVisitor : public clang::RecursiveASTVisitor<LambdaVisitor> {
 public:
   bool shouldVisitTemplateInstantiations() const { return true; }
@@ -967,25 +1334,29 @@ public:
   }
 
   void collectGlobalPublications() {
-    // A flow-insensitive fixed point also handles assignment chains and loops.
-    // This set enforces the frontend contract; it is not an alias proof used
-    // by the device provenance analysis.
+    // Close local assignment edges before inspecting publication sinks. This
+    // enforces the frontend contract; it is not an alias proof used by the
+    // device provenance analysis.
     llvm::DenseSet<const clang::VarDecl *> Aliases;
     llvm::DenseSet<const clang::VarDecl *> GlobalAliases;
-    bool Changed;
-    do {
-      Changed = false;
-      for (const auto &Assignment : PointerAssignments) {
-        if (!Aliases.contains(Assignment.first) &&
-            expressionContainsWrapperPointer(Assignment.second, &Aliases))
-          Changed |= Aliases.insert(Assignment.first).second;
-        if (!GlobalAliases.contains(Assignment.first) &&
-            (Assignment.first->getType()->isPointerType() ||
-             Assignment.first->getType()->isReferenceType()) &&
-            referencesGlobalStorage(Assignment.second, &GlobalAliases, true))
-          Changed |= GlobalAliases.insert(Assignment.first).second;
-      }
-    } while (Changed);
+    llvm::SmallVector<VariableTransfer, 32> PointerTransfers;
+    llvm::SmallVector<VariableTransfer, 32> GlobalTransfers;
+    for (const auto &[Destination, Source] : PointerAssignments) {
+      PointerTransfers.push_back({Destination, Source});
+      if (Destination->getType()->isPointerType() ||
+          Destination->getType()->isReferenceType())
+        GlobalTransfers.push_back({Destination, Source});
+    }
+    closeVariableTransfers(PointerTransfers, Aliases,
+                           [](const clang::Expr *Source, const auto &Known) {
+                             return expressionContainsWrapperPointer(Source,
+                                                                     &Known);
+                           });
+    closeVariableTransfers(GlobalTransfers, GlobalAliases,
+                           [](const clang::Expr *Source, const auto &Known) {
+                             return referencesGlobalStorage(Source, &Known,
+                                                            true);
+                           });
 
     for (clang::VarDecl *Variable : Variables) {
       if (!Variable->hasGlobalStorage())
@@ -1009,44 +1380,18 @@ public:
     // only a known host-to-host or device-to-host copy into local storage is
     // exempt. A language-level memcpy into a visible global is the same
     // publication even though no assignment expression appears in the AST.
-    for (const clang::CallExpr *Call : Calls) {
-      const clang::FunctionDecl *Callee = Call->getDirectCallee();
-      if (!Callee || Call->getNumArgs() < 2)
-        continue;
-      llvm::StringRef Name = Callee->getName();
-      bool ToSymbol = Name == "cudaMemcpyToSymbol" ||
-                      Name == "cudaMemcpyToSymbolAsync" ||
-                      Name == "hipMemcpyToSymbol" ||
-                      Name == "hipMemcpyToSymbolAsync";
-      bool OrdinaryCopy = Name == "cudaMemcpy" ||
-                          Name == "cudaMemcpyAsync" || Name == "hipMemcpy" ||
-                          Name == "hipMemcpyAsync";
-      bool MemoryCopy = Name == "memcpy" || Name == "memmove" ||
-                        Name == "__builtin_memcpy" ||
-                        Name == "__builtin_memmove" ||
-                        Name == "__builtin_memcpy_inline";
-      if (!ToSymbol && !OrdinaryCopy && !MemoryCopy)
-        continue;
-      bool KnownCopyToHost = false;
-      if (OrdinaryCopy && Call->getNumArgs() >= 4) {
-        const auto *Kind = llvm::dyn_cast_or_null<clang::DeclRefExpr>(
-            ignoreTransparentExprs(Call->getArg(3)));
-        if (const auto *Enumerator =
-                Kind ? llvm::dyn_cast<clang::EnumConstantDecl>(Kind->getDecl())
-                     : nullptr) {
-          llvm::StringRef Direction = Enumerator->getName();
-          KnownCopyToHost = Direction == "cudaMemcpyHostToHost" ||
-                            Direction == "cudaMemcpyDeviceToHost" ||
-                            Direction == "hipMemcpyHostToHost" ||
-                            Direction == "hipMemcpyDeviceToHost";
-        }
-      }
-      bool GlobalDestination =
-          referencesGlobalStorage(Call->getArg(0), &GlobalAliases);
-      if ((ToSymbol || (OrdinaryCopy && (!KnownCopyToHost || GlobalDestination)) ||
-           (MemoryCopy && GlobalDestination)) &&
-          expressionContainsWrapperPointer(Call->getArg(1), &Aliases))
+    for (const clang::CallExpr *Call : Calls)
+      if (copyPublishesWrapperData(Call, Aliases, GlobalAliases))
         GlobalWrapperPublications.push_back(Call);
+    for (clang::FunctionDecl *Function : Functions) {
+      PublicationFlow Flow;
+      if (const clang::Expr *Publication =
+              Flow.find(Function, Aliases, GlobalAliases)) {
+        if (Flow.unresolvedCall())
+          OpaqueWrapperEscapes.push_back(Publication);
+        else
+          GlobalWrapperPublications.push_back(Publication);
+      }
     }
   }
 
@@ -1089,6 +1434,7 @@ public:
   llvm::SmallVector<clang::VarDecl *, 8> GlobalWrapperStorage;
   llvm::SmallVector<clang::VarDecl *, 8> GlobalWrapperPointerStorage;
   llvm::SmallVector<const clang::Expr *, 8> GlobalWrapperPublications;
+  llvm::SmallVector<const clang::Expr *, 8> OpaqueWrapperEscapes;
   llvm::SmallVector<clang::VarDecl *, 32> Variables;
   llvm::SmallVector<clang::BinaryOperator *, 32> Assignments;
   llvm::SmallVector<clang::CallExpr *, 16> Calls;
@@ -1161,6 +1507,11 @@ public:
                          : clang::DiagnosticsEngine::Error,
         "a pointer to a registered lambda cannot be stored in "
         "global-lifetime storage");
+    const unsigned UncheckedPointerEscape = Diagnostics.getCustomDiagID(
+        ContractWarnOnly ? clang::DiagnosticsEngine::Warning
+                         : clang::DiagnosticsEngine::Error,
+        "a registered lambda pointer cannot be passed to a function whose "
+        "memory effects cannot be checked");
     const unsigned AlreadyRegistered = Diagnostics.getCustomDiagID(
         clang::DiagnosticsEngine::Error,
         "a lambda returned by proteus::register_lambda cannot be registered "
@@ -1227,9 +1578,19 @@ public:
       if (ReportedGlobalPointers.insert(Variable->getCanonicalDecl()).second)
         Diagnostics.Report(Variable->getLocation(), GlobalWrapperPointerStorage)
             << Variable->getSourceRange();
+    llvm::DenseSet<unsigned> ReportedPublications;
     for (const clang::Expr *Publication : Visitor.GlobalWrapperPublications)
-      Diagnostics.Report(Publication->getExprLoc(), GlobalWrapperPointerStorage)
-          << Publication->getSourceRange();
+      if (ReportedPublications
+              .insert(Publication->getExprLoc().getRawEncoding())
+              .second)
+        Diagnostics.Report(Publication->getExprLoc(),
+                           GlobalWrapperPointerStorage)
+            << Publication->getSourceRange();
+    for (const clang::Expr *Call : Visitor.OpaqueWrapperEscapes)
+      if (ReportedPublications.insert(Call->getExprLoc().getRawEncoding())
+              .second)
+        Diagnostics.Report(Call->getExprLoc(), UncheckedPointerEscape)
+            << Call->getSourceRange();
 
     llvm::DenseSet<uint64_t> ReportedStorageHazards;
     for (clang::FunctionDecl *Function : Visitor.Functions) {

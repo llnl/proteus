@@ -24,6 +24,7 @@ template <typename F>
 const F *PublishedSource;
 
 void publish(Registered *Destination, const Registered *Source) {
+  // expected-error@+1 {{cannot be stored in global-lifetime storage}}
   PublishedDestination<Registered> = Destination;
   PublishedSource<Registered> = Source;
 }

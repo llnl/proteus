@@ -272,6 +272,31 @@ CREATE_GPU_TEST(shared_array shared_array.cpp)
 CREATE_GPU_TEST(lambda_shared_array_private lambda_shared_array_private.cpp)
 CREATE_GPU_TEST(lambda_published_pointer lambda_published_pointer.cpp)
 CREATE_GPU_TEST(lambda_integer_address lambda_integer_address.cpp)
+# These reproducers deliberately construct registered closures in managed
+# storage. Check the production frontend contract for both GPU backends; the
+# runtime paths are outside that contract.
+if(PROTEUS_ENABLE_HIP)
+    set(frontend_test_compiler ${CMAKE_HIP_COMPILER})
+    list(GET CMAKE_HIP_ARCHITECTURES 0 frontend_test_arch)
+else()
+    set(frontend_test_compiler ${CMAKE_CUDA_COMPILER})
+    list(GET CMAKE_CUDA_ARCHITECTURES 0 frontend_test_arch)
+endif()
+foreach(test IN ITEMS lambda_constant_symbol_pointer
+                      lambda_floating_address lambda_kernarg_alias)
+    add_test(NAME ${test}.${lang}.frontend_reject
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMPILER=${frontend_test_compiler}
+            -DTEST_PLUGIN=$<TARGET_FILE:ProteusASTChecker>
+            -DTEST_INCLUDE_DIR=${PROJECT_SOURCE_DIR}/include
+            -DTEST_BACKEND=${lang}
+            -DTEST_ARCH=${frontend_test_arch}
+            -DTEST_CUDA_TOOLKIT=${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}
+            -DTEST_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/${test}.cpp
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/expect_frontend_rejection.cmake)
+    set_tests_properties(${test}.${lang}.frontend_reject PROPERTIES
+        LABELS "ast;gpu")
+endforeach()
 CREATE_GPU_TEST(enable_disable enable_disable.cpp)
 CREATE_GPU_TEST(lambda_multiple lambda_multiple.cpp)
 CREATE_GPU_TEST(lambda_def lambda_def.cpp)

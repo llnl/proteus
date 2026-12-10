@@ -5,6 +5,8 @@ target_include_directories(contextual_use_def PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src/include)
 target_include_directories(contextual_use_def SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(contextual_use_def PRIVATE
+    ${PROTEUS_LLVM_PASSPLUGIN_DEFINITIONS})
 if(LLVM_LINK_LLVM_DYLIB)
     target_link_libraries(contextual_use_def PRIVATE LLVM)
 else()

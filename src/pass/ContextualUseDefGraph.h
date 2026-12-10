@@ -563,9 +563,8 @@ public:
       // when this module contains only its publication store. HIP's one-byte
       // compilation-unit marker is retained solely by llvm.compiler.used;
       // check its uses below rather than treating it as mutable user storage.
-      bool IsHIPCompilationMarker =
-          GV.getName().starts_with("__hip_cuid_") &&
-          GV.getValueType()->isIntegerTy(8);
+      bool IsHIPCompilationMarker = GV.getName().starts_with("__hip_cuid_") &&
+                                    GV.getValueType()->isIntegerTy(8);
       if (!GV.hasLocalLinkage() && !IsHIPCompilationMarker)
         return true;
       llvm::SmallVector<const llvm::Value *, 8> Pending{&GV};
@@ -592,10 +591,11 @@ public:
               if (F && F->hasLocalLinkage() && !F->isDeclaration() &&
                   ArgNo < F->arg_size()) {
                 auto *Formal = F->getArg(ArgNo);
-                if (llvm::all_of(Formal->users(), [Formal](const llvm::User *Use) {
-                      auto *Store = llvm::dyn_cast<llvm::StoreInst>(Use);
-                      return Store && Store->getPointerOperand() == Formal;
-                    }))
+                if (llvm::all_of(
+                        Formal->users(), [Formal](const llvm::User *Use) {
+                          auto *Store = llvm::dyn_cast<llvm::StoreInst>(Use);
+                          return Store && Store->getPointerOperand() == Formal;
+                        }))
                   continue;
               }
             }

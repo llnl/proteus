@@ -46,7 +46,8 @@ public:
           int64_t Sizeof;
           if (!getConstantValue(CB->getArgOperand(0), N, M.getDataLayout())) {
             if (Func.isDeclaration())
-              reportFatalError("Dynamic shared array has no fallback definition");
+              reportFatalError(
+                  "Dynamic shared array has no fallback definition");
             if (Config::get().traceSpecializations())
               Logger::trace("[SharedArray] Retain fallback for dynamic size\n");
             continue;
