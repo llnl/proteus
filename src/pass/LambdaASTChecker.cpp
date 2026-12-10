@@ -1003,6 +1003,51 @@ public:
           referencesGlobalStorage(Operator->getLHS(), &GlobalAliases) &&
           expressionContainsWrapperPointer(Operator->getRHS(), &Aliases))
         GlobalWrapperPublications.push_back(Operator);
+    // A host runtime copy can publish pointer bytes without an assignment in
+    // the AST. Symbol copies always write global device storage. An ordinary
+    // CUDA/HIP copy can also put those bytes in device-accessible storage;
+    // only a known host-to-host or device-to-host copy into local storage is
+    // exempt. A language-level memcpy into a visible global is the same
+    // publication even though no assignment expression appears in the AST.
+    for (const clang::CallExpr *Call : Calls) {
+      const clang::FunctionDecl *Callee = Call->getDirectCallee();
+      if (!Callee || Call->getNumArgs() < 2)
+        continue;
+      llvm::StringRef Name = Callee->getName();
+      bool ToSymbol = Name == "cudaMemcpyToSymbol" ||
+                      Name == "cudaMemcpyToSymbolAsync" ||
+                      Name == "hipMemcpyToSymbol" ||
+                      Name == "hipMemcpyToSymbolAsync";
+      bool OrdinaryCopy = Name == "cudaMemcpy" ||
+                          Name == "cudaMemcpyAsync" || Name == "hipMemcpy" ||
+                          Name == "hipMemcpyAsync";
+      bool MemoryCopy = Name == "memcpy" || Name == "memmove" ||
+                        Name == "__builtin_memcpy" ||
+                        Name == "__builtin_memmove" ||
+                        Name == "__builtin_memcpy_inline";
+      if (!ToSymbol && !OrdinaryCopy && !MemoryCopy)
+        continue;
+      bool KnownCopyToHost = false;
+      if (OrdinaryCopy && Call->getNumArgs() >= 4) {
+        const auto *Kind = llvm::dyn_cast_or_null<clang::DeclRefExpr>(
+            ignoreTransparentExprs(Call->getArg(3)));
+        if (const auto *Enumerator =
+                Kind ? llvm::dyn_cast<clang::EnumConstantDecl>(Kind->getDecl())
+                     : nullptr) {
+          llvm::StringRef Direction = Enumerator->getName();
+          KnownCopyToHost = Direction == "cudaMemcpyHostToHost" ||
+                            Direction == "cudaMemcpyDeviceToHost" ||
+                            Direction == "hipMemcpyHostToHost" ||
+                            Direction == "hipMemcpyDeviceToHost";
+        }
+      }
+      bool GlobalDestination =
+          referencesGlobalStorage(Call->getArg(0), &GlobalAliases);
+      if ((ToSymbol || (OrdinaryCopy && (!KnownCopyToHost || GlobalDestination)) ||
+           (MemoryCopy && GlobalDestination)) &&
+          expressionContainsWrapperPointer(Call->getArg(1), &Aliases))
+        GlobalWrapperPublications.push_back(Call);
+    }
   }
 
   bool VisitCXXRecordDecl(clang::CXXRecordDecl *Record) {
@@ -1012,6 +1057,7 @@ public:
   }
 
   bool VisitCallExpr(clang::CallExpr *Call) {
+    Calls.push_back(Call);
     if (isProteusFunction(Call, "proteus::jit_variable"))
       JitVariableCalls.push_back(Call);
     else if (isProteusFunction(Call, "proteus::register_lambda") &&
@@ -1042,9 +1088,10 @@ public:
   llvm::SmallVector<clang::CXXRecordDecl *, 8> Unions;
   llvm::SmallVector<clang::VarDecl *, 8> GlobalWrapperStorage;
   llvm::SmallVector<clang::VarDecl *, 8> GlobalWrapperPointerStorage;
-  llvm::SmallVector<clang::Expr *, 8> GlobalWrapperPublications;
+  llvm::SmallVector<const clang::Expr *, 8> GlobalWrapperPublications;
   llvm::SmallVector<clang::VarDecl *, 32> Variables;
   llvm::SmallVector<clang::BinaryOperator *, 32> Assignments;
+  llvm::SmallVector<clang::CallExpr *, 16> Calls;
   llvm::SmallVector<std::pair<const clang::VarDecl *, const clang::Expr *>, 32>
       PointerAssignments;
   llvm::SmallVector<clang::FunctionDecl *, 32> Functions;

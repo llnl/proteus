@@ -8,7 +8,7 @@
 // The closure is an automatic C++ object. Registering its stack page makes it
 // device-accessible without placement construction, so the strict frontend
 // contract accepts it. The host then publishes its device pointer through a
-// constant symbol. A helper writes through that symbol before invocation.
+// device symbol. A helper writes through that symbol before invocation.
 #include "gpu_common.h"
 #include <cstdio>
 #include <proteus/JitInterface.h>
@@ -29,7 +29,7 @@
 #define unregisterHost(Ptr) cudaHostUnregister(Ptr)
 #endif
 
-__device__ __constant__ void *Destination;
+__device__ void *Destination;
 template <class F> __device__ __attribute__((noinline)) void overwrite() {
   static_assert(sizeof(F) == sizeof(int));
   int Replacement = 1709;

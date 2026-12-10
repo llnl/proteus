@@ -99,6 +99,7 @@ class ContextualUseDefGraph {
                  std::unique_ptr<ConnectionTags>>
       TagCache;
   llvm::DenseMap<const llvm::Module *, bool> UnmodeledGlobalStorage;
+  llvm::DenseMap<const llvm::Module *, bool> HostUpdatedConstantStorage;
   static constexpr unsigned MaxWork = 4096;
   static constexpr unsigned MaxDepth = 16;
 
@@ -283,17 +284,20 @@ public:
     };
     Add(Root, ConnectionTags::Pointer);
     // A kernel launch has no device-side caller to relate a pointer argument
-    // to a separate integer argument holding the same address. Search the
-    // bounded use graph of each incoming integer for a pointer reconstruction.
-    // Such an input may alias the tracked closure; tag its uses as a possible
-    // pointer path in this call context. An incomplete scan also creates the
-    // edge: absence of inttoptr on a truncated path is not disconnection.
+    // to a separate scalar argument holding the same address. Search the
+    // bounded use graph of integer and floating-point arguments for a pointer
+    // reconstruction (floating-point arguments can carry address bits through
+    // a bitcast to an integer). Such an input may alias the tracked closure;
+    // tag its uses as a possible pointer path in this call context. An
+    // incomplete scan also creates the edge: absence of inttoptr on a
+    // truncated path is not disconnection.
     if (auto *A = llvm::dyn_cast<llvm::Argument>(Root);
         A && A->getType()->isPointerTy() &&
         (A->getParent()->getCallingConv() == llvm::CallingConv::AMDGPU_KERNEL ||
          A->getParent()->getCallingConv() == llvm::CallingConv::PTX_Kernel)) {
       for (llvm::Argument &Other : A->getParent()->args()) {
-        if (!Other.getType()->isIntegerTy())
+        if (!Other.getType()->isIntegerTy() &&
+            !Other.getType()->isFloatingPointTy())
           continue;
         const auto &Uses = tags(&Other, Boundary, Context);
         if (Uses.Unresolved || llvm::any_of(Uses.Values, [](const auto &Entry) {
@@ -494,6 +498,56 @@ public:
       return ConnectionResult::Unresolved;
     if (Call.onlyReadsMemory())
       return ConnectionResult::Disconnected;
+    // Unlike ordinary LLVM constants, externally initialized constants can be
+    // updated by the host between launches. Keep a call that reaches a load
+    // from one unresolved, without making unrelated calls in the module
+    // unresolved as well.
+    auto ReadsHostUpdatedConstant = [&](llvm::Function *Root) {
+      if (!Root)
+        return false;
+      auto [GlobalIt, NewGlobalSummary] =
+          HostUpdatedConstantStorage.try_emplace(Call.getModule(), false);
+      if (NewGlobalSummary)
+        for (const llvm::GlobalVariable &GV : Call.getModule()->globals())
+          if (GV.isConstant() && GV.isExternallyInitialized()) {
+            GlobalIt->second = true;
+            break;
+          }
+      if (!GlobalIt->second)
+        return false;
+      llvm::SmallVector<llvm::Function *, 8> Pending{Root};
+      llvm::SmallPtrSet<llvm::Function *, 16> Seen;
+      unsigned Budget = MaxWork;
+      while (!Pending.empty()) {
+        if (!Budget--)
+          return true;
+        llvm::Function *F = Pending.pop_back_val();
+        if (!Seen.insert(F).second)
+          continue;
+        for (llvm::BasicBlock &BB : *F)
+          for (llvm::Instruction &I : BB) {
+            if (!Budget--)
+              return true;
+            if (auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+              auto *Global = llvm::dyn_cast<llvm::GlobalVariable>(
+                  llvm::getUnderlyingObject(Load->getPointerOperand()));
+              if (Global && Global->isConstant() &&
+                  Global->isExternallyInitialized())
+                return true;
+            }
+            auto *Nested = llvm::dyn_cast<llvm::CallBase>(&I);
+            if (!Nested || Nested->onlyAccessesArgMemory())
+              continue;
+            auto *Callee = Nested->getCalledFunction();
+            if (!Callee || Callee->isDeclaration() || Callee->isInterposable())
+              return true;
+            Pending.push_back(Callee);
+          }
+      }
+      return false;
+    };
+    if (ReadsHostUpdatedConstant(Call.getCalledFunction()))
+      return ConnectionResult::Unresolved;
     const auto &Tags = tags(const_cast<llvm::Value *>(Tracked.Ptr),
                             UseBoundary ? *UseBoundary : Call, Context);
     if (Tags.Calls.contains(&Call))

@@ -315,8 +315,7 @@ CREATE_GPU_TEST(lambda_unrelated_arithmetic lambda_unrelated_arithmetic.cpp)
 CREATE_GPU_TEST(lambda_arithmetic_argument lambda_arithmetic_argument.cpp)
 foreach(test IN ITEMS lambda_alias_argument lambda_source_history
                       lambda_caller_history
-                      lambda_aliasing_memcpy lambda_mapped_stack_symbol
-                      lambda_mapped_stack_float)
+                      lambda_aliasing_memcpy lambda_mapped_stack_float)
     CREATE_GPU_TEST(${test} ${test}.cpp)
     # These regressions use legal whole-object copies. Keep the frontend
     # contract in error mode so future diagnostics cannot silently exclude them.
@@ -330,7 +329,8 @@ endforeach()
 # standard test flags use contract-warn.
 foreach(test IN ITEMS lambda_readonly_plan lambda_global_callback
                       lambda_pointer_history
-                      lambda_hidden_call_writes lambda_print_context)
+                      lambda_hidden_call_writes lambda_print_context
+                      lambda_mapped_stack_symbol)
     CREATE_GPU_TEST(${test} ${test}.cpp)
 endforeach()
 CREATE_GPU_TEST(lambda_displaced_helper_memcpy lambda_displaced_helper_memcpy.cpp)

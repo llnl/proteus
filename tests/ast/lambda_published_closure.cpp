@@ -30,6 +30,7 @@ void publish(Registered *Destination, const Registered *Source) {
 
 void overwrite(const char *Message) {
   if (Message[0])
+    // expected-error@+1 {{cannot be stored in global-lifetime storage}}
     __builtin_memcpy(PublishedDestination<Registered>,
                      PublishedSource<Registered>, sizeof(Registered));
 }
