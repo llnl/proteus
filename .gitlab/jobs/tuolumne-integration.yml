@@ -27,6 +27,8 @@
         - cmake-link_llvm-shared_proteus
         - mpi-shared-cache
         PROTEUS_CI_ROCM_VERSION: ["6.4.3", "7.1.1", "7.2.0"]
+      - PROTEUS_CI_INTEGRATION_TEST: mfem-raja
+        PROTEUS_CI_ROCM_VERSION: "7.2.0"
 
 test-integration-tuolumne:
   extends: [.base-job, .variants]
