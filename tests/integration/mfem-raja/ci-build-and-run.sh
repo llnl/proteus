@@ -40,18 +40,24 @@ if [ "${BACKEND}" = "cuda" ]; then
     -DCMAKE_CUDA_FLAGS=-std=c++17
   )
 else
+  case "${CI_MACHINE:?CI_MACHINE must identify the HIP cluster}" in
+    tioga) HIP_ARCH=gfx90a ;;
+    tuolumne) HIP_ARCH=gfx942 ;;
+    *) echo "Unsupported HIP cluster: ${CI_MACHINE}" >&2; exit 2 ;;
+  esac
+
   PROTEUS_BACKEND_OPTIONS=(
     -DPROTEUS_ENABLE_HIP=ON
   )
   RAJA_BACKEND_OPTIONS=(
     -DRAJA_ENABLE_HIP=ON
     -DCMAKE_HIP_COMPILER="${LLVM_INSTALL_DIR}/bin/clang++"
-    "-DCMAKE_HIP_ARCHITECTURES=gfx942;gfx90a"
+    "-DCMAKE_HIP_ARCHITECTURES=${HIP_ARCH}"
   )
   MFEM_BACKEND_OPTIONS=(
     -DMFEM_USE_HIP=ON
     -DCMAKE_HIP_COMPILER="${LLVM_INSTALL_DIR}/bin/clang++"
-    "-DCMAKE_HIP_ARCHITECTURES=gfx942;gfx90a"
+    "-DCMAKE_HIP_ARCHITECTURES=${HIP_ARCH}"
   )
 fi
 
@@ -95,7 +101,9 @@ if [ -z "${RAJA_CONFIG_DIR}" ]; then
 fi
 RAJA_CONFIG_DIR="$(dirname "${RAJA_CONFIG_DIR}")"
 
-run_logged git clone --depth 1 https://github.com/mfem/mfem.git mfem
+run_logged git clone --depth 1 --single-branch \
+  --branch feature/bowen/mfem-raja-integration \
+  https://github.com/mfem/mfem.git mfem
 
 # PROTEUS_DEBUG_OUTPUT is a runtime setting. Keeping it in the environment
 # during configure and compilation ensures any JIT work performed by MFEM's
