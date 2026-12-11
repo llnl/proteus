@@ -10,6 +10,9 @@ PROTEUS_CI_LLVM_VERSION=20.1.8
 PYTHON_VERSION=3.12
 
 # Load cuda module.
+if [ "${PROTEUS_CI_INTEGRATION_TEST}" = "mfem-raja" ]; then
+  ml load cmake/3.30
+fi
 ml load cuda/12
 
 install_miniforge() {
