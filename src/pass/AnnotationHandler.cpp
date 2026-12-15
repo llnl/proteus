@@ -1229,13 +1229,11 @@ void AnnotationHandler::parseJitGlobalAnnotations(
     if (Annotation->getAsCString().compare("jit"))
       continue;
 
-    // Get or create the JitFunctionInfo for Fn.
+    // Register the function even when the annotation has no arguments.
     auto &RCInfos = RCInfoMap[Fn];
 
-    if (Entry->getOperand(4)->isNullValue()) {
-      RCInfos = {};
+    if (Entry->getOperand(4)->isNullValue())
       continue;
-    }
 
     DEBUG(Logger::logs("proteus-pass")
           << "AnnotArgs " << *Entry->getOperand(4)->getOperand(0) << "\n");
