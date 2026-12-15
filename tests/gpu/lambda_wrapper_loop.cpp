@@ -29,6 +29,8 @@ static auto makeBody(int Base) {
 }
 
 static auto makeWritingBody(int Base, int *Values) {
+  // A const operator can write through a capture. If the call-effect proof
+  // cannot establish disjointness from the closure, keep the runtime path.
   return proteus::register_lambda(
       [Value = proteus::jit_variable(Base), Values] __host__ __device__(int I) {
         int Current = Value + I;
@@ -64,6 +66,6 @@ int main() {
 // CHECK: [LambdaSpec] Replacing slot 0 with i32 41
 // CHECK: wrapper loop result 126
 // CHECK: [KernelConfig] ID:{{.*}}kernelWrapperLoop
-// CHECK: [LambdaSpec] Replacing slot 0 with i32 51
+// CHECK-NOT: [LambdaSpec] Replacing slot
 // CHECK: wrapper loop write result 156 values 51 52 53
 // clang-format on

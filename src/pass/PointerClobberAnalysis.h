@@ -270,7 +270,7 @@ public:
         State.getAA(), UseBoundary.getModule()->getDataLayout(), GetDT);
     SmallPtrSet<MemoryAccess *, 16> Active;
     SmallVector<MemoryPhi *, 8> RefiningPhis;
-    SmallPtrSet<MemoryPhi *, 8> WrapperCallBackedgePhis;
+    SmallPtrSet<MemoryPhi *, 8> HarmlessCallBackedgePhis;
     unsigned Budget = 256;
     std::function<MemoryAccess *(MemoryAccess *)> Refine =
         [&](MemoryAccess *Start) -> MemoryAccess * {
@@ -282,25 +282,17 @@ public:
       if (auto *Def = dyn_cast<MemoryDef>(Clobber)) {
         auto *CB = dyn_cast_or_null<CallBase>(Def->getMemoryInst());
         if (CB) {
-          Function *Callee = CB->getCalledFunction();
-          bool IsWrapperCall =
-              Callee && Callee->hasMetadata("proteus.wrapper_call");
-          if (IsWrapperCall && !RefiningPhis.empty()) {
-            // The preanalysis proved that this call cannot modify the tracked
-            // closure. On a loop backedge, follow its incoming state and let
-            // the phi collapse only if the remaining incoming paths agree.
-            WrapperCallBackedgePhis.insert(RefiningPhis.back());
+          ConnectionResult Connectivity = ConnectionQuery
+                                              ? ConnectionQuery(*CB, Location)
+                                              : ConnectionResult::Unresolved;
+          // Const-callability says nothing about writes through arguments or
+          // captured pointers, including writes to another closure. Every
+          // skipped call needs a proof for this particular memory location.
+          if (Connectivity == ConnectionResult::Disconnected ||
+              CallWrites.cannotModify(*CB, Location)) {
+            if (!RefiningPhis.empty())
+              HarmlessCallBackedgePhis.insert(RefiningPhis.back());
             Result = Refine(Def->getDefiningAccess());
-          } else {
-            ConnectionResult Connectivity = ConnectionQuery
-                                                ? ConnectionQuery(*CB, Location)
-                                                : ConnectionResult::Unresolved;
-            // A completed disconnection proof from collection can discharge
-            // a clobber. Absence from an incomplete candidate set cannot.
-            // Retain existing call-effect proofs for other calls.
-            if (Connectivity == ConnectionResult::Disconnected ||
-                CallWrites.cannotModify(*CB, Location))
-              Result = Refine(Def->getDefiningAccess());
           }
         }
       } else if (auto *Phi = dyn_cast<MemoryPhi>(Clobber)) {
@@ -310,10 +302,10 @@ public:
         MemoryAccess *Common = nullptr;
         RefiningPhis.push_back(Phi);
         for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I) {
-          WrapperCallBackedgePhis.erase(Phi);
+          HarmlessCallBackedgePhis.erase(Phi);
           MemoryAccess *Incoming = Refine(Phi->getIncomingValue(I));
-          bool WrapperCallBackedge = WrapperCallBackedgePhis.erase(Phi);
-          if (Incoming == Phi && WrapperCallBackedge)
+          bool HarmlessCallBackedge = HarmlessCallBackedgePhis.erase(Phi);
+          if (Incoming == Phi && HarmlessCallBackedge)
             continue;
           if (!Common)
             Common = Incoming;

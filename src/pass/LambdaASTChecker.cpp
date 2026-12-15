@@ -228,19 +228,36 @@ getIntrinsicDestination(const clang::Expr *Arg, clang::ASTContext &Context) {
   if (const auto *AddrOf = llvm::dyn_cast_or_null<clang::UnaryOperator>(Arg);
       AddrOf && AddrOf->getOpcode() == clang::UO_AddrOf)
     Lvalue = ignoreTransparentExprs(AddrOf->getSubExpr());
+  else if (Arg && Arg->getType()->isArrayType())
+    Lvalue = Arg; // ignoreTransparentExprs removed the array-to-pointer decay.
   else if (Arg && Arg->getType()->isPointerType())
     return IntrinsicDestination{Arg->getType()->getPointeeType(),
                                 Arg->getType()->getPointeeType(), 0};
   if (!Lvalue)
     return std::nullopt;
 
-  // Accumulate constant member offsets through a (possibly nested) member
-  // chain: &E.Prefix.Body, &E->Body, ... Bail (conservatively unknown offset
-  // root) on anything else, e.g. array indexing with a dynamic index.
+  // Accumulate member offsets and constant indices into known arrays. For an
+  // unknown containing object, retain the destination's own typed extent.
   uint64_t OffsetBits = 0;
   const clang::Expr *Current = Lvalue;
-  while (const auto *Member = llvm::dyn_cast<clang::MemberExpr>(
-             ignoreTransparentExprs(Current))) {
+  while (true) {
+    Current = ignoreTransparentExprs(Current);
+    if (const auto *Index =
+            llvm::dyn_cast<clang::ArraySubscriptExpr>(Current)) {
+      clang::Expr::EvalResult Result;
+      const clang::Expr *Base = ignoreTransparentExprs(Index->getBase());
+      if (!Base->getType()->isArrayType() ||
+          !Index->getIdx()->EvaluateAsInt(Result, Context) ||
+          Result.Val.getInt().isNegative())
+        return IntrinsicDestination{Lvalue->getType(), Lvalue->getType(), 0};
+      OffsetBits += Result.Val.getInt().getZExtValue() *
+                    Context.getTypeSize(Index->getType());
+      Current = Base;
+      continue;
+    }
+    const auto *Member = llvm::dyn_cast<clang::MemberExpr>(Current);
+    if (!Member)
+      break;
     const auto *Field =
         llvm::dyn_cast<clang::FieldDecl>(Member->getMemberDecl());
     if (!Field)
@@ -259,45 +276,67 @@ getIntrinsicDestination(const clang::Expr *Arg, clang::ASTContext &Context) {
                               OffsetBits / 8};
 }
 
-// Byte interval [Offset, Offset + Size) of the first wrapper found inside
-// Root (by value, through bases/fields/arrays), or nullopt if none.
-std::optional<std::pair<uint64_t, uint64_t>>
-getWrapperIntervalInType(clang::QualType Root, clang::ASTContext &Context,
-                         unsigned Depth = 0) {
-  if (Depth > 8)
-    return std::nullopt;
-  Root = Root.getNonReferenceType();
-  const clang::CXXRecordDecl *Record = getCanonicalRecord(Root);
+// Check every wrapper intersected by a write. A whole-object copy may cover
+// several wrappers; covering the first says nothing about a partial last one.
+// Array elements repeat the same layout, so only the two boundary elements and
+// one complete interior element need inspection, even for very large arrays.
+bool violatesWrapperCopy(clang::QualType Type, clang::ASTContext &Context,
+                         uint64_t ObjectBegin, uint64_t WriteBegin,
+                         std::optional<uint64_t> WriteEnd, bool IsSet,
+                         unsigned &Budget, unsigned Depth = 0) {
+  Type = Type.getNonReferenceType();
+  if (Type->isDependentType() || Type->isIncompleteType())
+    return false;
+  const auto *Record = getCanonicalRecord(Type);
+  const auto *Array = Context.getAsConstantArrayType(Type);
+  if (!Record && !Array)
+    return false;
+  uint64_t ObjectSize = Context.getTypeSizeInChars(Type).getQuantity();
+  uint64_t ObjectEnd = ObjectBegin + ObjectSize;
+  if (WriteBegin >= ObjectEnd || (WriteEnd && *WriteEnd <= ObjectBegin))
+    return false;
+  if (!IsSet && WriteEnd && WriteBegin <= ObjectBegin && *WriteEnd >= ObjectEnd)
+    return false;
+  if (!Budget || Depth >= 64)
+    return true; // An incomplete check cannot certify a partial copy.
+  --Budget;
   if (Record && isLambdaFunctorWrapper(Record))
-    return std::make_pair(uint64_t{0},
-                          Context.getTypeSizeInChars(Root).getQuantity());
-  if (const auto *Array = Root->getAsArrayTypeUnsafe()) {
-    if (auto Inner = getWrapperIntervalInType(Array->getElementType(), Context,
-                                              Depth + 1))
-      return Inner; // first element's instance suffices for overlap checks
-    return std::nullopt;
+    return true;
+  auto Check = [&](clang::QualType Child, uint64_t Offset) {
+    return violatesWrapperCopy(Child, Context, ObjectBegin + Offset, WriteBegin,
+                               WriteEnd, IsSet, Budget, Depth + 1);
+  };
+  if (Array) {
+    uint64_t ElementSize =
+        Context.getTypeSizeInChars(Array->getElementType()).getQuantity();
+    if (!ElementSize || !ObjectSize)
+      return false;
+    uint64_t First =
+        (std::max(WriteBegin, ObjectBegin) - ObjectBegin) / ElementSize;
+    uint64_t End = WriteEnd ? std::min(*WriteEnd, ObjectEnd) : ObjectEnd;
+    uint64_t Last = (End - 1 - ObjectBegin) / ElementSize;
+    return Check(Array->getElementType(), First * ElementSize) ||
+           (Last != First &&
+            Check(Array->getElementType(), Last * ElementSize)) ||
+           (Last > First + 1 &&
+            Check(Array->getElementType(), (First + 1) * ElementSize));
   }
-  if (!Record || !Record->hasDefinition())
-    return std::nullopt;
+  Record = Record->getDefinition();
+  if (!Record)
+    return false;
   const clang::ASTRecordLayout &Layout = Context.getASTRecordLayout(Record);
   for (const clang::CXXBaseSpecifier &Base : Record->bases()) {
-    if (auto Inner =
-            getWrapperIntervalInType(Base.getType(), Context, Depth + 1)) {
-      const auto *BaseRecord = getCanonicalRecord(Base.getType());
-      const auto *BaseDecl = llvm::cast<clang::CXXRecordDecl>(BaseRecord);
-      uint64_t BaseOff =
-          (Base.isVirtual() ? Layout.getVBaseClassOffset(BaseDecl)
-                            : Layout.getBaseClassOffset(BaseDecl))
-              .getQuantity();
-      return std::make_pair(BaseOff + Inner->first, Inner->second);
-    }
+    const auto *BaseDecl = getCanonicalRecord(Base.getType());
+    uint64_t Offset = (Base.isVirtual() ? Layout.getVBaseClassOffset(BaseDecl)
+                                        : Layout.getBaseClassOffset(BaseDecl))
+                          .getQuantity();
+    if (Check(Base.getType(), Offset))
+      return true;
   }
   for (const clang::FieldDecl *Field : Record->fields())
-    if (auto Inner =
-            getWrapperIntervalInType(Field->getType(), Context, Depth + 1))
-      return std::make_pair(Context.getFieldOffset(Field) / 8 + Inner->first,
-                            Inner->second);
-  return std::nullopt;
+    if (Check(Field->getType(), Context.getFieldOffset(Field) / 8))
+      return true;
+  return false;
 }
 
 class VariableReferenceVisitor
@@ -653,7 +692,8 @@ bool returnsRuntimeStatus(const clang::CallExpr *Call) {
     return false;
   std::string QualifiedName = Callee->getQualifiedNameAsString();
   llvm::StringRef Name(QualifiedName);
-  return (Call->getNumArgs() >= 3 &&
+  return isRuntimeKernelLaunch(Call) ||
+         (Call->getNumArgs() >= 3 &&
           (Name == "cudaHostRegister" || Name == "hipHostRegister" ||
            Name == "cudaHostGetDevicePointer" ||
            Name == "hipHostGetDevicePointer" || isSymbolCopy(Name))) ||
@@ -879,28 +919,19 @@ public:
       auto Destination = getIntrinsicDestination(Call->getArg(0), Context);
       if (!Destination)
         break;
-      auto Wrapper = getWrapperIntervalInType(Destination->RootType, Context);
-      if (!Wrapper)
-        break; // no registered wrapper in the written object
-
-      // Wrapper interval within the root; write interval within the root.
-      uint64_t WrapperBegin = Wrapper->first;
-      uint64_t WrapperEnd = Wrapper->first + Wrapper->second;
       uint64_t WriteBegin = Destination->OffsetInRoot;
       clang::Expr::EvalResult Length;
-      bool HasLength = Call->getArg(2)->EvaluateAsInt(Length, Context);
-      if (!HasLength) {
-        // Unknown length: diagnose only if the write could reach the
-        // wrapper, i.e. it does not start past the wrapper's end.
-        if (WriteBegin < WrapperEnd)
-          report(Call->getExprLoc(), Call->getSourceRange(),
-                 StorageHazard::MemoryBuiltinOnWrapper, MemoryBuiltinOnWrapper);
-        break;
+      std::optional<uint64_t> WriteEnd;
+      if (Call->getArg(2)->EvaluateAsInt(Length, Context)) {
+        uint64_t Bytes = Length.Val.getInt().getZExtValue();
+        if (!Bytes)
+          break;
+        if (Bytes <= UINT64_MAX - WriteBegin)
+          WriteEnd = WriteBegin + Bytes;
       }
-      uint64_t WriteEnd = WriteBegin + Length.Val.getInt().getZExtValue();
-      bool Overlaps = WriteBegin < WrapperEnd && WriteEnd > WrapperBegin;
-      bool Covers = WriteBegin <= WrapperBegin && WriteEnd >= WrapperEnd;
-      if (Overlaps && (IsSet || !Covers))
+      unsigned Budget = 4096;
+      if (violatesWrapperCopy(Destination->RootType, Context, 0, WriteBegin,
+                              WriteEnd, IsSet, Budget))
         report(Call->getExprLoc(), Call->getSourceRange(),
                StorageHazard::MemoryBuiltinOnWrapper, MemoryBuiltinOnWrapper);
       break;
@@ -1224,14 +1255,25 @@ public:
       }
       llvm::DenseSet<const clang::VarDecl *> Incoming;
       llvm::DenseSet<const clang::VarDecl *> IncomingGlobals = GlobalAliases;
-      unsigned Count = std::min(Call->getNumArgs(), Callee->getNumParams());
+      // A member operator call's argument zero is its implicit object, not
+      // the first formal. Mapping it to a scalar formal taints ordinary
+      // indices/status values with the wrapper pointer's provenance.
+      const auto *Method = llvm::dyn_cast<clang::CXXMethodDecl>(Callee);
+      unsigned FirstArgument = llvm::isa<clang::CXXOperatorCallExpr>(Call) &&
+                                       Method &&
+                                       Method->isImplicitObjectMemberFunction()
+                                   ? 1
+                                   : 0;
+      unsigned Count =
+          std::min(Call->getNumArgs() - FirstArgument, Callee->getNumParams());
       for (unsigned I = 0; I < Count; ++I) {
+        const clang::Expr *Argument = Call->getArg(I + FirstArgument);
         const clang::ParmVarDecl *Formal = Callee->getParamDecl(I);
-        if (referencesGlobalStorage(Call->getArg(I), &GlobalAliases, true))
+        if (referencesGlobalStorage(Argument, &GlobalAliases, true))
           IncomingGlobals.insert(Formal->getCanonicalDecl());
         // Typed formals are handled by the direct checker in their own body.
         if (!typeContainsLambdaFunctorWrapper(Formal->getType(), 0, true) &&
-            carries(Call->getArg(I), Tags))
+            carries(Argument, Tags))
           Incoming.insert(Formal->getCanonicalDecl());
       }
       if (!Incoming.empty() &&

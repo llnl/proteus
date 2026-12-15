@@ -56,6 +56,34 @@ struct LambdaKernelArgAnalysis {
   std::optional<RuntimeConstantType> ChangedRCLayout = std::nullopt;
 };
 
+using LambdaKernelArgAnalysisList = SmallVector<LambdaKernelArgAnalysis, 2>;
+
+// One lambda call can flow through multiple device kernels. Retain all distinct
+// kernel symbols, but a single kernel/callsite must have one unambiguous
+// argument location and runtime-constant layout.
+inline bool
+appendLambdaKernelArgAnalysis(LambdaKernelArgAnalysisList &Results,
+                              const LambdaKernelArgAnalysis &Candidate) {
+  for (const auto &Existing : Results) {
+    if (Existing.KernelFunction != Candidate.KernelFunction)
+      continue;
+    return Existing.KernelArgIndex == Candidate.KernelArgIndex &&
+           Existing.Offset == Candidate.Offset &&
+           Existing.ChangedRCLayout == Candidate.ChangedRCLayout;
+  }
+  Results.push_back(Candidate);
+  return true;
+}
+
+inline bool
+appendLambdaKernelArgAnalyses(LambdaKernelArgAnalysisList &Results,
+                              const LambdaKernelArgAnalysisList &Candidates) {
+  for (const auto &Candidate : Candidates)
+    if (!appendLambdaKernelArgAnalysis(Results, Candidate))
+      return false;
+  return true;
+}
+
 struct FunctionAnalysis {
   Value *PtrArgToCB = nullptr;
   uint32_t ArgIndex = 0;
@@ -102,6 +130,7 @@ private:
   std::optional<RuntimeConstantType> ChangedRC = std::nullopt;
   bool AnalysisSuccess = false;
   bool AnalysisFailed = false;
+  LambdaKernelArgAnalysisList ResolvedKernelArgInfos;
 
   // The two flags are a unit: never both true. Every conservative decline
   // routes through here.
@@ -114,6 +143,9 @@ private:
   // because each sub-analysis starts with a fresh Seen set.
   int AnalysisDepth = 0;
   static constexpr int MaxAnalysisDepth = 32;
+  // A depth limit alone still allows exponential work on shared PHI/select
+  // DAGs. All sub-analyses for one invocation consume the same work budget.
+  std::shared_ptr<unsigned> RemainingWork = std::make_shared<unsigned>(4096);
 
   // Constructor used for cloning and merging branches of phi node analysis
   LambdaArgVisitor(Value *Start, Instruction *LastSeen, CallBase *LambdaCBArg,
@@ -126,9 +158,13 @@ private:
   }
 
 public:
-  LambdaKernelArgAnalysis getKernelArgInfo() {
-    return LambdaKernelArgAnalysis{KernelFunction, KernelArg, Offset,
-                                   ChangedRC};
+  LambdaKernelArgAnalysisList getKernelArgInfos() {
+    if (!ResolvedKernelArgInfos.empty())
+      return ResolvedKernelArgInfos;
+    if (!KernelFunction)
+      return {};
+    return {
+        LambdaKernelArgAnalysis{KernelFunction, KernelArg, Offset, ChangedRC}};
   }
   // Whenever the analysis encounters an instruction returning a Ptr
   // memory analysis is required to identify a dominating write,
@@ -137,16 +173,19 @@ public:
   // to discover the Ptr needing analysis, so as to prevent cycles.
   Instruction *MemoryAnalysisPtrUse = nullptr;
   auto back() { return WorkList.back(); }
-  void popBack() { WorkList.pop_back(); }
+  void popBack() {
+    WorkList.pop_back();
+    --*RemainingWork;
+  }
   bool seen(Value *Val) { return Seen.contains(Val); }
   void markAsSeen(Value *Val) { Seen.insert(Val); }
   bool empty() { return WorkList.empty(); }
   bool success() { return AnalysisSuccess; }
-  bool failed() { return AnalysisFailed; }
+  bool failed() { return AnalysisFailed || !*RemainingWork; }
   auto getOffset() { return Offset; }
 
 private:
-  inline std::optional<LambdaKernelArgAnalysis>
+  inline std::optional<LambdaKernelArgAnalysisList>
   cloneAndAnalyze(Value *Start, Instruction *MemoryAnalysisPtrUse,
                   int64_t StartOffset) {
     if (AnalysisDepth >= MaxAnalysisDepth) {
@@ -158,6 +197,7 @@ private:
     LambdaArgVisitor Visitor(Start, MemoryAnalysisPtrUse, LambdaCB, StartOffset,
                              DL, ClobberOracle, FunctorSize);
     Visitor.AnalysisDepth = AnalysisDepth + 1;
+    Visitor.RemainingWork = RemainingWork;
     Visitor.FollowingInvocationPointee = FollowingInvocationPointee;
     Visitor.PointeeUseBoundary = PointeeUseBoundary;
     Visitor.PendingPointees = PendingPointees;
@@ -165,6 +205,8 @@ private:
       auto [V, AccessedFrom] = Visitor.back();
       Visitor.MemoryAnalysisPtrUse = AccessedFrom;
       Visitor.popBack();
+      if (Visitor.failed())
+        break;
       // Prevent loops/infinite recursion
       if (Visitor.seen(V))
         continue;
@@ -179,7 +221,10 @@ private:
     }
     if (!Visitor.success() || Visitor.failed())
       return std::nullopt;
-    return Visitor.getKernelArgInfo();
+    auto Results = Visitor.getKernelArgInfos();
+    if (Results.empty())
+      return std::nullopt;
+    return Results;
   }
 
   inline std::optional<FunctionAnalysis> analyzeFunction(CallBase &CB,
@@ -207,6 +252,7 @@ private:
                              MemoryAnalysisPtrUse, LambdaCB, StartOffset, DL,
                              ClobberOracle, FunctorSize);
     Visitor.AnalysisDepth = AnalysisDepth + 1;
+    Visitor.RemainingWork = RemainingWork;
     // This sub-analysis recovers the returned pointer's identity. Its caller
     // subsequently checks the mapped pointee at the original consuming use,
     // including this call's writes; do not query caller memory in this frame.
@@ -218,6 +264,8 @@ private:
             << Visitor.getOffset() << "\n");
       Visitor.MemoryAnalysisPtrUse = AccessedFrom;
       Visitor.popBack();
+      if (Visitor.failed())
+        break;
       // Prevent loops/infinite recursion
       if (Visitor.seen(V))
         continue;
@@ -648,15 +696,56 @@ public:
         CallSites.push_back(CB);
     }
 
-    // This visitor does not carry call context. Following more than one
-    // caller would let worklist order choose which actual argument supplies
-    // the lambda, so reject that shape conservatively.
-    if (AddressEscapes || CallSites.size() != 1) {
+    // Analyze direct callers independently. A helper may be shared by multiple
+    // kernels; retain the locations when they are unambiguous per kernel.
+    if (AddressEscapes || CallSites.empty()) {
       DEBUG(Logger::logs("proteus-pass")
             << "[Lambda arg analysis]: Expected one direct caller for argument "
             << A << "; found " << CallSites.size()
             << (AddressEscapes ? " plus address-escaping uses" : "") << "\n");
       fail();
+      return;
+    }
+
+    if (CallSites.size() > 1) {
+      Instruction *OriginalPointeeUseBoundary = PointeeUseBoundary;
+      LambdaKernelArgAnalysisList Results;
+      for (CallBase *Call : CallSites) {
+        if (FollowingInvocationPointee && InPointeeFrame)
+          PointeeUseBoundary = Call;
+        auto Analysis =
+            cloneAndAnalyze(Call->getArgOperand(ArgNum), Call, Offset);
+        PointeeUseBoundary = OriginalPointeeUseBoundary;
+        if (!Analysis) {
+          DEBUG(Logger::logs("proteus-pass")
+                << "[Lambda arg analysis]: A direct caller failed to resolve "
+                   "argument "
+                << A << " to a kernel argument\n");
+          fail();
+          return;
+        }
+        for (const auto &Info : *Analysis) {
+          if (!appendLambdaKernelArgAnalysis(Results, Info)) {
+            DEBUG(Logger::logs("proteus-pass")
+                  << "[Lambda arg analysis]: Direct callers resolve to "
+                     "different locations for the same kernel and argument "
+                  << A << "\n");
+            fail();
+            return;
+          }
+        }
+      }
+      if (Results.empty()) {
+        fail();
+        return;
+      }
+      ResolvedKernelArgInfos = std::move(Results);
+      KernelFunction = ResolvedKernelArgInfos.front().KernelFunction;
+      KernelArg = ResolvedKernelArgInfos.front().KernelArgIndex;
+      Offset = ResolvedKernelArgInfos.front().Offset;
+      ChangedRC = ResolvedKernelArgInfos.front().ChangedRCLayout;
+      AnalysisSuccess = true;
+      AnalysisFailed = false;
       return;
     }
 
@@ -692,22 +781,25 @@ public:
       fail();
       return;
     }
-    auto BaseSlot = FirstAnalysis->KernelArgIndex;
-    auto BaseOffset = FirstAnalysis->Offset;
+    LambdaKernelArgAnalysisList Results;
+    if (!appendLambdaKernelArgAnalyses(Results, *FirstAnalysis)) {
+      fail();
+      return;
+    }
 
     for (size_t Idx = 1; Idx < P.getNumIncomingValues(); ++Idx) {
       auto Analysis = cloneAndAnalyze(P.getIncomingValue(Idx),
                                       MemoryAnalysisPtrUse, Offset);
-      if (!Analysis || Analysis->KernelArgIndex != BaseSlot ||
-          Analysis->Offset != BaseOffset) {
+      if (!Analysis || !appendLambdaKernelArgAnalyses(Results, *Analysis)) {
         fail();
         return;
       }
     }
-    KernelFunction = FirstAnalysis->KernelFunction;
-    Offset = BaseOffset;
-    KernelArg = BaseSlot;
-    ChangedRC = FirstAnalysis->ChangedRCLayout;
+    ResolvedKernelArgInfos = std::move(Results);
+    KernelFunction = ResolvedKernelArgInfos.front().KernelFunction;
+    Offset = ResolvedKernelArgInfos.front().Offset;
+    KernelArg = ResolvedKernelArgInfos.front().KernelArgIndex;
+    ChangedRC = ResolvedKernelArgInfos.front().ChangedRCLayout;
     AnalysisSuccess = true;
     AnalysisFailed = false;
   }
@@ -721,23 +813,23 @@ public:
         cloneAndAnalyze(S.getTrueValue(), MemoryAnalysisPtrUse, Offset);
     auto FalseAnalysis =
         cloneAndAnalyze(S.getFalseValue(), MemoryAnalysisPtrUse, Offset);
+    LambdaKernelArgAnalysisList Results;
     if (!TrueAnalysis || !FalseAnalysis ||
-        TrueAnalysis->KernelFunction != FalseAnalysis->KernelFunction ||
-        TrueAnalysis->KernelArgIndex != FalseAnalysis->KernelArgIndex ||
-        TrueAnalysis->Offset != FalseAnalysis->Offset ||
-        TrueAnalysis->ChangedRCLayout != FalseAnalysis->ChangedRCLayout) {
+        !appendLambdaKernelArgAnalyses(Results, *TrueAnalysis) ||
+        !appendLambdaKernelArgAnalyses(Results, *FalseAnalysis)) {
       DEBUG(Logger::logs("proteus-pass")
             << "[Lambda arg analysis]: Select arms do not resolve to the "
-               "same kernel argument and offset: "
+               "same location per kernel: "
             << S << "\n");
       fail();
       return;
     }
 
-    KernelFunction = TrueAnalysis->KernelFunction;
-    KernelArg = TrueAnalysis->KernelArgIndex;
-    Offset = TrueAnalysis->Offset;
-    ChangedRC = TrueAnalysis->ChangedRCLayout;
+    ResolvedKernelArgInfos = std::move(Results);
+    KernelFunction = ResolvedKernelArgInfos.front().KernelFunction;
+    KernelArg = ResolvedKernelArgInfos.front().KernelArgIndex;
+    Offset = ResolvedKernelArgInfos.front().Offset;
+    ChangedRC = ResolvedKernelArgInfos.front().ChangedRCLayout;
     AnalysisSuccess = true;
     AnalysisFailed = false;
   }
@@ -745,7 +837,7 @@ public:
 
 inline bool analyzeLambdaUses(
     llvm::Module &M,
-    DenseMap<CallBase *, LambdaKernelArgAnalysis> &CallBaseToArgOffset,
+    DenseMap<CallBase *, LambdaKernelArgAnalysisList> &CallBaseToArgOffset,
     const SmallVector<CallBase *> &CBToAnalyze, uint64_t FunctorStructSize,
     std::shared_ptr<MemorySSAClobberOracle> Oracle) {
   DEBUG(Logger::logs("proteus-pass") << "Beginning analysis " << "\n");
@@ -755,6 +847,8 @@ inline bool analyzeLambdaUses(
       auto [V, LastSeen] = Visitor.back();
       Visitor.MemoryAnalysisPtrUse = LastSeen;
       Visitor.popBack();
+      if (Visitor.failed())
+        break;
       // Prevent loops/infinite recursion
       if (Visitor.seen(V))
         continue;
@@ -774,10 +868,12 @@ inline bool analyzeLambdaUses(
             << *FunctorCB << "\n");
       return false;
     }
-    LambdaKernelArgAnalysis Info = Visitor.getKernelArgInfo();
-    if (!Info.KernelFunction)
+    LambdaKernelArgAnalysisList Infos = Visitor.getKernelArgInfos();
+    if (Infos.empty() || llvm::any_of(Infos, [](const auto &Info) {
+          return !Info.KernelFunction;
+        }))
       return false;
-    CallBaseToArgOffset[FunctorCB] = Info;
+    CallBaseToArgOffset[FunctorCB] = std::move(Infos);
   }
   return true;
 }

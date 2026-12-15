@@ -591,7 +591,7 @@ private:
       if (!optionalMeta)
         reportFatalError("Internal Proteus Error: Missing metadata on functor "
                          "size.  Please report this bug.");
-      DenseMap<CallBase *, LambdaKernelArgAnalysis> CallBaseToArgOffset;
+      DenseMap<CallBase *, LambdaKernelArgAnalysisList> CallBaseToArgOffset;
       // If capture offset analysis fails, the manifest entries above still
       // register the kernels for the unspecialized JIT path.
       if (!analyzeLambdaUses(M, CallBaseToArgOffset, CBToAnalyze, *optionalMeta,
@@ -600,17 +600,20 @@ private:
 
       for (CallBase *CB : CBToAnalyze) {
         auto It = CallBaseToArgOffset.find(CB);
-        if (It == CallBaseToArgOffset.end() || !It->second.KernelFunction)
+        if (It == CallBaseToArgOffset.end() || It->second.empty())
           reportFatalError("Missing lambda kernel-arg analysis result");
 
         uint32_t CallsiteIndex = NextCallsiteIndex++;
         setLambdaCallsiteMetadata(*CB, FunctorId, CallsiteIndex);
-        MarkKernel(It->second.KernelFunction);
-        auto &Records = KernelManifest[It->second.KernelFunction->getName()];
-        Records.push_back(LambdaManifestRecord{
-            FunctorId, CallsiteIndex, It->second.KernelArgIndex,
-            It->second.Offset,
-            It->second.ChangedRCLayout.value_or(RuntimeConstantType::NONE)});
+        for (const auto &Info : It->second) {
+          if (!Info.KernelFunction)
+            reportFatalError("Missing lambda kernel-arg target");
+          MarkKernel(Info.KernelFunction);
+          auto &Records = KernelManifest[Info.KernelFunction->getName()];
+          Records.push_back(LambdaManifestRecord{
+              FunctorId, CallsiteIndex, Info.KernelArgIndex, Info.Offset,
+              Info.ChangedRCLayout.value_or(RuntimeConstantType::NONE)});
+        }
       }
     }
 

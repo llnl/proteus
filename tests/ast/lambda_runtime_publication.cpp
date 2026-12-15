@@ -24,6 +24,12 @@ int cudaHostGetDevicePointer(void **, void *, unsigned);
 int hipHostGetDevicePointer(void **, void *, unsigned);
 int hipHostRegister(void *, unsigned long, unsigned);
 const char *hipGetErrorString(int);
+const char *cudaGetErrorString(int);
+int hipLaunchKernel(const void *, unsigned, unsigned, void **, unsigned long,
+                    void *);
+int cudaLaunchKernel(const void *, unsigned, unsigned, void **, unsigned long,
+                     void *);
+void reportError(const char *);
 void *GlobalOpaqueSlot;
 
 void publishByRuntimeCopy(Registered *Body) {
@@ -139,6 +145,25 @@ void runtimeStatusIsNotAddressData(Registered *Body) {
     (void)hipGetErrorString(Status);
 }
 
+void launchStatusIsNotAddressData(Registered *Body, const void *Kernel) {
+  void *Args[] = {Body};
+  int HipStatus = hipLaunchKernel(Kernel, 1, 1, Args, 0, nullptr);
+  if (HipStatus)
+    reportError(hipGetErrorString(HipStatus));
+  int CudaStatus = cudaLaunchKernel(Kernel, 1, 1, Args, 0, nullptr);
+  if (CudaStatus)
+    reportError(cudaGetErrorString(CudaStatus));
+}
+
+void reportValue(int);
+void scalarOperatorArgumentIsNotPointerData(Registered *Body) {
+  auto Caller = proteus::register_lambda([Body](int Index) {
+    reportValue(Index);
+    return (*Body)();
+  });
+  Caller(5);
+}
+
 struct ReturnRelay {
   Registered *Body;
   AddressBits encode() const { return reinterpret_cast<AddressBits>(Body); }
@@ -149,4 +174,18 @@ void methodReturnPublication(Registered *Body) {
   // expected-error@+1 {{memory effects cannot be checked}}
   publishBits(Relay.encode());
   publishBits(Relay.unrelated());
+}
+
+// Const-callability does not make the object itself immutable. An explicit
+// argument can alias the receiver and legally replace ordinary captures.
+auto makeSelfWriter(int Value) {
+  return proteus::register_lambda([Value](auto *Dst, const auto *Src) {
+    __builtin_memcpy(Dst, Src, sizeof(*Dst));
+    return Value;
+  });
+}
+int selfWriterIsLegal() {
+  auto Body = makeSelfWriter(11);
+  auto Source = makeSelfWriter(37);
+  return Body(&Body, &Source);
 }

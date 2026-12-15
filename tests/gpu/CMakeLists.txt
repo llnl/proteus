@@ -300,6 +300,7 @@ endforeach()
 CREATE_GPU_TEST(enable_disable enable_disable.cpp)
 CREATE_GPU_TEST(lambda_multiple lambda_multiple.cpp)
 CREATE_GPU_TEST(lambda_wrapper_loop lambda_wrapper_loop.cpp)
+CREATE_GPU_TEST(lambda_wrapper_clobber lambda_wrapper_clobber.cpp)
 CREATE_GPU_TEST(lambda_def lambda_def.cpp)
 CREATE_GPU_TEST(lambda_cast_capture lambda_cast_capture.cpp)
 CREATE_GPU_TEST(lambda_factory lambda_factory.cpp)
@@ -343,16 +344,10 @@ foreach(test IN ITEMS lambda_alias_argument lambda_source_history
                       lambda_caller_history
                       lambda_aliasing_memcpy lambda_mapped_stack_float)
     CREATE_GPU_TEST(${test} ${test}.cpp)
-    # These regressions use legal whole-object copies. Keep the frontend
-    # contract in error mode so future diagnostics cannot silently exclude them.
-    get_target_property(strict_options ${test}.${lang} COMPILE_OPTIONS)
-    list(REMOVE_ITEM strict_options
-         "SHELL:-Xclang -plugin-arg-proteus-lambda-checker -Xclang -contract-warn")
-    set_property(TARGET ${test}.${lang} PROPERTY COMPILE_OPTIONS "${strict_options}")
 endforeach()
 # These deliberately violate the closure-storage or global-publication
 # contract to exercise the IR fallback. Production builds reject them; the
-# standard test flags use contract-warn.
+# warning mode is enabled explicitly for these fixtures below.
 foreach(test IN ITEMS lambda_readonly_plan lambda_global_callback
                       lambda_pointer_history
                       lambda_hidden_call_writes lambda_print_context
@@ -361,6 +356,24 @@ foreach(test IN ITEMS lambda_readonly_plan lambda_global_callback
 endforeach()
 CREATE_GPU_TEST(lambda_displaced_helper_memcpy lambda_displaced_helper_memcpy.cpp)
 CREATE_GPU_TEST(lambda_callee_join_no_phi lambda_callee_join_no_phi.cpp)
+# Only fixtures intentionally outside the production storage contract may
+# downgrade diagnostics. Ordinary CPU/GPU tests use the consumer settings.
+foreach(test IN ITEMS lambda_published_pointer lambda_integer_address
+                      lambda_readonly_plan lambda_global_callback
+                      lambda_pointer_history lambda_hidden_call_writes
+                      lambda_print_context lambda_mapped_stack_symbol
+                      lambda_reconciliation_adversarial
+                      lambda_mixed_field_overwrite lambda_store_order
+                      lambda_memory_intrinsic_shapes lambda_call_shapes
+                      lambda_unknown_clobber lambda_traversal_guards
+                      lambda_inst_visitor_call_clobber
+                      lambda_argument_collection)
+    target_compile_options(${test}.${lang} PRIVATE
+        "SHELL:-Xclang -plugin-arg-proteus-lambda-checker -Xclang -contract-warn")
+endforeach()
+target_compile_options(lambda_declaration_clobber.${lang}.rdc PRIVATE
+    "SHELL:-Xclang -plugin-arg-proteus-lambda-checker -Xclang -contract-warn")
+
 CREATE_PROTEUS_GPU_SHARED_LIBRARY(lambda_factory_so_tu1 lambda_factory_tu1.cpp)
 CREATE_PROTEUS_GPU_SHARED_LIBRARY(lambda_factory_so_tu2 lambda_factory_tu2.cpp)
 CREATE_GPU_TEST_LIBS(lambda_factory_so_runner "lambda_factory_so_tu1;lambda_factory_so_tu2" lambda_factory_so_runner.cpp)
