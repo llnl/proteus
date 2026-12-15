@@ -299,6 +299,7 @@ foreach(test IN ITEMS lambda_constant_symbol_pointer
 endforeach()
 CREATE_GPU_TEST(enable_disable enable_disable.cpp)
 CREATE_GPU_TEST(lambda_multiple lambda_multiple.cpp)
+CREATE_GPU_TEST(lambda_wrapper_loop lambda_wrapper_loop.cpp)
 CREATE_GPU_TEST(lambda_def lambda_def.cpp)
 CREATE_GPU_TEST(lambda_cast_capture lambda_cast_capture.cpp)
 CREATE_GPU_TEST(lambda_factory lambda_factory.cpp)

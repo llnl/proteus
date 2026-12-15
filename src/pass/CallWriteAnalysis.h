@@ -14,7 +14,9 @@
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/GlobalVariable.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/Support/MathExtras.h>
 
 namespace proteus {
@@ -295,6 +297,37 @@ class CallWriteAnalysis {
     Value *Ptr = const_cast<Value *>(Write.Ptr);
     int64_t Offset = 0;
     unsigned Frame = Calls.size();
+    Value *Underlying = Ptr;
+    SmallPtrSet<Value *, 16> SeenBases;
+    while (SeenBases.insert(Underlying).second) {
+      if (auto *GEP = dyn_cast<GEPOperator>(Underlying)) {
+        Underlying = GEP->getPointerOperand();
+        continue;
+      }
+      auto *Op = dyn_cast<Operator>(Underlying);
+      if (Op && (Op->getOpcode() == Instruction::BitCast ||
+                 Op->getOpcode() == Instruction::AddrSpaceCast)) {
+        Underlying = Op->getOperand(0);
+        continue;
+      }
+      break;
+    }
+    // A write rooted in an alloca of the function currently being inspected
+    // cannot alias storage in the original caller. Strip variable-index GEPs
+    // and address-space casts here: simplifyPointer only accumulates constant
+    // offsets and intentionally leaves those expressions unresolved.
+    if (Frame) {
+      Function *Current = Calls[Frame - 1]->getCalledFunction();
+      if (auto *Local = dyn_cast<AllocaInst>(Underlying);
+          Local && Local->getFunction() == Current)
+        return true;
+    }
+    // Static/shared/global objects cannot overlap a tracked object whose
+    // caller-local origin has already been proven private. This also handles
+    // variable-index GEPs through an address-space cast, which the offset
+    // projection below cannot reduce to a GlobalVariable.
+    if (PrivateObject && isa<GlobalVariable>(Underlying))
+      return true;
     // Project a destination up the inspected callees into the original
     // caller. We do not climb above that caller to refine its argument aliases.
     while (RemainingInstructions) {

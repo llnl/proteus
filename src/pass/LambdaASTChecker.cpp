@@ -355,6 +355,16 @@ public:
       : Aliases(Aliases), ReturnsPointerBits(std::move(ReturnsPointerBits)),
         TaggedThis(TaggedThis) {}
 
+  bool TraverseLambdaExpr(clang::LambdaExpr *Lambda) {
+    // Pointer provenance in a closure comes from its captures. Walking the
+    // body here is unnecessary and can recurse through deeply nested HIP/CAMP
+    // templates when a launch argument contains a lambda expression.
+    for (clang::Expr *CaptureInit : Lambda->capture_inits())
+      if (!TraverseStmt(CaptureInit))
+        return false;
+    return true;
+  }
+
   bool TraverseStmt(clang::Stmt *Statement) {
     // Publication tracks pointer values, not all computations that consume a
     // pointer. Keep explicit pointer-to-integer casts so address encoding does
@@ -545,6 +555,33 @@ bool isMappedPointerQuery(llvm::StringRef Name) {
          Name == "hipHostGetDevicePointer";
 }
 
+bool hasUntypedKernelArguments(const clang::CallExpr *Call, unsigned Index) {
+  if (Call->getNumArgs() <= Index)
+    return false;
+  clang::QualType ArgsType = Call->getArg(Index)->getType();
+  return ArgsType->isPointerType() &&
+         ArgsType->getPointeeType()->isVoidPointerType();
+}
+
+bool isRuntimeKernelLaunch(const clang::CallExpr *Call) {
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee || Call->getNumArgs() != 6)
+    return false;
+  std::string QualifiedName = Callee->getQualifiedNameAsString();
+  llvm::StringRef Name(QualifiedName);
+  if (Name != "cudaLaunchKernel" && Name != "hipLaunchKernel")
+    return false;
+  return hasUntypedKernelArguments(Call, 3);
+}
+
+bool isRajaHipKernelLaunch(const clang::CallExpr *Call) {
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee || Call->getNumArgs() != 7 ||
+      Callee->getQualifiedNameAsString() != "RAJA::hip::launch")
+    return false;
+  return hasUntypedKernelArguments(Call, 3);
+}
+
 bool copyPublishesWrapperData(
     const clang::CallExpr *Call,
     const llvm::DenseSet<const clang::VarDecl *> &Sources,
@@ -594,8 +631,11 @@ bool hasModeledPublicationBehavior(const clang::CallExpr *Call) {
   llvm::StringRef Name(QualifiedName);
   // The marker observes an address; host registration maps an object but does
   // not publish its pointer into user-visible device storage. Copy operations
-  // are handled by copyPublishesWrapperData and local transfer edges.
+  // are handled by copyPublishesWrapperData and local transfer edges. A kernel
+  // launch consumes its argument array to supply the kernel's explicit
+  // arguments; it does not publish those addresses to device global storage.
   return (Name == "__proteus_take_address" && Call->getNumArgs() == 1) ||
+         isRuntimeKernelLaunch(Call) || isRajaHipKernelLaunch(Call) ||
          isMemoryCopy(Call) ||
          (Call->getNumArgs() >= 3 &&
           (Name == "memset" || Name == "__builtin_memset" ||
@@ -1167,10 +1207,14 @@ public:
                 return callReturnsPointerBits(Result, Tags);
               }))
         return Call;
+      // Apply known call models before inspecting an available function body.
+      // RAJA's HIP launcher is a host-side marshalling wrapper; recursively
+      // tracing its CAMP error-reporting path otherwise mistakes its temporary
+      // kernel argument array for a pointer publication.
+      if (hasModeledPublicationBehavior(Call))
+        continue;
       const clang::FunctionDecl *Callee = Call->getDirectCallee();
       if (!Callee || !Callee->hasBody()) {
-        if (hasModeledPublicationBehavior(Call))
-          continue;
         for (const clang::Expr *Argument : Call->arguments())
           if (carries(Argument, Tags)) {
             UnresolvedCall = true;

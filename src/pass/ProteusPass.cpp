@@ -730,13 +730,14 @@ private:
   /// clang-format off
   /// instrumentLambdaLaunchCallsites creates function calls that ultimately
   /// populate the runtime LambdaRegistry using information from the lambda
-  /// manifests.  However, it does so indirectly in the following way: (1) Look
-  /// at every host stub in the StubToKernelMap.  If the stub's (key in map)
-  /// kernel (value in map)
-  ///     contains lambda calls (as indicated by the lambda manifests) identify
-  ///     the kernel launch site within the IR of the stub
+  /// manifests.  However, it does so indirectly in the following way:
+  /// (1) Look at every host stub in the StubToKernelMap.  If the stub's (key in
+  /// map)
+  ///     kernel (value in map) contains lambda calls (as indicated by the
+  ///     lambda
+  //      manifests) identify the kernel launch site within the IR of the stub
   /// (2) Begin building IR for a registration function for that GPU kernel.
-  /// This registration function dynamically
+  ///     This registration function dynamically
   ///     loads runtime constants from the kernel blob (the void** args passed
   ///     to the launch function). (a) Inject the
   ///     __proteus_begin_device_lambda_launch function call, which tells the
@@ -751,7 +752,7 @@ private:
   ///         materializeDeviceLambdaValuePtr.
   ///     (c) Inject __proteus_finalize_device_lambda_launch to finalize
   /// (3) Populate LambdaRegistrationHelpers with a pointer to the new
-  /// registration function. The LambdaRegistry holds
+  ///     registration function. The LambdaRegistry holds
   ///     this pointer to the registration function, keyed on the kernel
   ///     address, and calls it during the runtime before lambda specialization
   ///     occurs.

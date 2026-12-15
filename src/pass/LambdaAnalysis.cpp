@@ -131,7 +131,6 @@ public:
       registerLambdaRuntimeConstants(M, LambdaStorageTypeToJitIndices,
                                      FunctorIDToLambdaTypeMap,
                                      FunctorIDToFunctorTypeMap);
-      attachFunctorSizeToCallsiteMetadata(M, FunctorIDToFunctorTypeMap);
     }
 
     DEBUG(Logger::logs("lambda-pass")
@@ -146,26 +145,6 @@ public:
 
 private:
   ProteusTypes Types;
-
-  /// Record the registered functor's byte size on each wrapper operator so
-  /// the kernel-arg analysis can reason about the functor's full extent
-  /// rather than a single byte. A partial copy can replace only some closure
-  /// slots, so byte-zero provenance alone is not sufficient.
-  void attachFunctorSizeToCallsiteMetadata(
-      Module &M,
-      const DenseMap<uint64_t, StructType *> &FunctorIDToFunctorTypeMap) {
-    const DataLayout &DL = M.getDataLayout();
-    for (auto &F : M.getFunctionList()) {
-      auto OptionalMeta = getU64Metadata(&F, "proteus.wrapper_call");
-      if (!OptionalMeta)
-        continue;
-      auto It = FunctorIDToFunctorTypeMap.find(*OptionalMeta);
-      if (It == FunctorIDToFunctorTypeMap.end() || !It->second->isSized())
-        continue;
-      setU64FunctionMetadata(&F, "proteus.functor_size",
-                             DL.getTypeAllocSize(It->second));
-    }
-  }
 
   static void findAnnotatedFunctions(Module &M, StringRef Wanted,
                                      SmallVectorImpl<Function *> &Out) {
@@ -287,7 +266,9 @@ private:
         return;
       if (CI->getZExtValue() != Id)
         reportFatalError("Conflicting u64 metadata for " + Key.str() +
-                         " on function " + F->getName().str());
+                         " on function " + F->getName().str() +
+                         " (existing=" + std::to_string(CI->getZExtValue()) +
+                         ", requested=" + std::to_string(Id) + ")");
       return;
     }
 
@@ -346,12 +327,10 @@ private:
       // the preprocessor-emitted FunctorID and proteus.wrapper_call keyword.
       setU64FunctionMetadata(FunctorOperator, "proteus.wrapper_call",
                              FunctorId);
-      // Record the closure's byte size from the annotation payload. This runs
-      // for host and device modules alike; the device kernel-arg analysis
-      // consumes it as the tracked entity's extent. On the host,
-      // attachFunctorSizeToCallsiteMetadata recomputes the size from the
-      // registered functor type, and setU64FunctionMetadata fatals on a
-      // mismatch -- a free layout cross-check.
+      // Keep the target-specific closure byte size from the annotation. The
+      // wrapper operator's LLVM type can have a different alloc size after
+      // host/device lowering, while kernel-arg analysis needs the C++ closure
+      // extent recorded by sizeof(LambdaType).
       if (auto SizeIt = FunctorSizes.find(FunctorOperator);
           SizeIt != FunctorSizes.end())
         setU64FunctionMetadata(FunctorOperator, "proteus.functor_size",
