@@ -99,6 +99,56 @@ Proteus automatically JIT-compiles a kernel that calls a registered device
 lambda. Explicit kernel annotations remain available for specializing kernel
 arguments or kernels without registered lambdas.
 
+Registered lambdas must be callable as `const`; mutable lambdas are unsupported.
+Captures marked with `jit_variable` must remain read-only. Attempting to mutate
+a variable captured by `jit_variable` will create undefined behavior. A const
+lambda may still write through ordinary pointer captures or explicit arguments,
+and those writes can prevent specialization of another closure.
+
+Keep registered lambdas in automatic storage and move them as complete
+objects. Whole-object copies, including copies inside containing structs or
+arrays, are supported. Partial byte copies, writes through type-erased mutable
+pointers, union storage, global-lifetime wrappers, and construction in storage
+whose automatic lifetime cannot be established are rejected by the frontend.
+Publishing wrapper pointers into global storage or passing them to an opaque
+function whose effects cannot be checked is also rejected. Normal GPU kernel
+launches and their argument marshalling are supported.
+
+Registered lambdas must also not be copied into global memory using GPU memory
+operations such as `hipMemcpy`, `cudaMemcpy`, or their asynchronous variants.
+Other forbidden memory-traffic patterns include:
+
+- **Partial or variable-length closure copies.** A `memcpy` or `memmove` must
+  completely cover every registered wrapper it overlaps. Copying all of one
+  wrapper and only part of the next wrapper in a struct or array is forbidden.
+  A runtime length that cannot be proven to satisfy this rule is also rejected.
+- **Clearing or patching closure bytes.** `memset` must not overlap a registered
+  wrapper, even when it clears the entire object. Writes through a cast such as
+  `reinterpret_cast<unsigned char *>(&Body)` are also forbidden, including
+  writes performed by a helper receiving that pointer.
+- **Publishing closure addresses through memory copies.** Copying a pointer to a
+  registered wrapper into a device symbol with `hipMemcpyToSymbol`,
+  `cudaMemcpyToSymbol`, or their asynchronous variants is forbidden. The same
+  restriction applies to copying pointer bytes into global storage with
+  `memcpy`, or into device-accessible storage with GPU copy operations.
+  Encoding the address as an integer or relaying it through a byte buffer does
+  not make publication legal.
+- **Publishing mapped closure addresses.** Writing a mapped address obtained
+  through `hipHostGetDevicePointer` or `cudaHostGetDevicePointer` into global
+  storage is forbidden. Obtaining an address in a local variable alone is not
+  publication.
+- **Untrackable updates to closure-pointer slots.** A slot is a variable or
+  field holding a pointer to a registered wrapper. Overwriting the same slot
+  through multiple helper calls, accessing it through type-erased byte offsets,
+  or publishing its address globally is forbidden. Helpers that return the
+  address of different such fields depending on a runtime condition are also
+  rejected.
+
+Within this source contract, specialization is an optional optimization. If the
+compiler cannot prove where a closure's bytes came from, cannot exclude a
+clobber, or reaches an analysis work limit, it retains the unspecialized JIT
+path. Such an analysis decline is different from a frontend contract error.
+
 ## C++ Annotations API
 
 Beyond attribute-based annotations, Proteus also provides a C++ API for
