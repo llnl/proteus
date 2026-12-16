@@ -1,7 +1,8 @@
 // Test the header contract independently of the AST plugin.
+// clang-format off
 // RUN: %clang -std=c++17 -fsyntax-only -I%proteus_include %s
-// RUN: %clang -std=c++17 -fsyntax-only -I%proteus_include -DTEST_MUTABLE
-// -Xclang -verify -Xclang -verify-ignore-unexpected=note %s
+// RUN: %clang -std=c++17 -fsyntax-only -I%proteus_include -DTEST_MUTABLE -Xclang -verify -Xclang -verify-ignore-unexpected=note %s
+// clang-format on
 
 #include <proteus/JitInterface.h>
 
