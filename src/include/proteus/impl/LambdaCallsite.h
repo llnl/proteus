@@ -17,17 +17,6 @@ namespace proteus {
 
 using namespace llvm;
 
-struct LambdaKernelArgLocation {
-  uint32_t KernelArgIndex;
-  int64_t Offset;
-  RuntimeConstantType StorageType = RuntimeConstantType::NONE;
-};
-
-using LambdaKernelArgLocationVec = SmallVector<LambdaKernelArgLocation, 4>;
-using LambdaKernelArgLocationMap =
-    DenseMap<uint64_t, LambdaKernelArgLocationVec>;
-using LambdaCallsiteLocationMap =
-    DenseMap<uint64_t, DenseMap<uint32_t, LambdaKernelArgLocation>>;
 using LambdaCallsiteRuntimeConstants = SmallVector<RuntimeConstant, 8>;
 using LambdaCallsiteRuntimeConstantsMap =
     DenseMap<uint64_t, LambdaCallsiteRuntimeConstants>;
@@ -82,29 +71,6 @@ getLambdaCallsiteIndex(const CallBase &CB, uint64_t ExpectedLambdaID) {
   if (!Metadata || Metadata->first != ExpectedLambdaID)
     return std::nullopt;
   return Metadata->second;
-}
-
-inline LambdaKernelArgLocationVec getOrderedLambdaKernelArgLocations(
-    const DenseMap<uint32_t, LambdaKernelArgLocation> &CallsiteLocations) {
-  LambdaKernelArgLocationVec Ordered;
-  if (CallsiteLocations.empty())
-    return Ordered;
-
-  SmallVector<uint32_t, 8> Indices;
-  Indices.reserve(CallsiteLocations.size());
-  for (const auto &KV : CallsiteLocations)
-    Indices.push_back(KV.first);
-  llvm::sort(Indices);
-
-  Ordered.reserve(Indices.size());
-  for (uint32_t Index : Indices) {
-    auto It = CallsiteLocations.find(Index);
-    if (It == CallsiteLocations.end())
-      continue;
-    Ordered.push_back(It->second);
-  }
-
-  return Ordered;
 }
 
 } // namespace proteus

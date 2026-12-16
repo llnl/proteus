@@ -12,7 +12,8 @@
 #ifndef PROTEUS_JIT_ENGINE_INFO_REGISTRY_H
 #define PROTEUS_JIT_ENGINE_INFO_REGISTRY_H
 
-#include "proteus/impl/CompilerInterfaceRuntimeConstantInfo.h"
+#include "proteus/Error.h"
+#include "proteus/impl/AnnotationRecord.h"
 
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallVector.h>
@@ -37,7 +38,7 @@ struct RegisterFunctionInfo {
   void *Handle;
   void *Kernel;
   char *KernelName;
-  ArrayRef<RuntimeConstantInfo *> RCInfoArray;
+  const AnnotationTableHeader *AnnotationTable;
 };
 
 struct RegisterFatBinaryInfo {
@@ -77,9 +78,10 @@ public:
   }
 
   void registerFunction(void *Handle, void *Kernel, char *KernelName,
-                        ArrayRef<RuntimeConstantInfo *> RCInfoArray) {
+                        const AnnotationTableHeader *AnnotationTable) {
     auto &FatbinInfo = getFatbinInfo(Handle);
-    FatbinInfo.Functions.push_back({Handle, Kernel, KernelName, RCInfoArray});
+    FatbinInfo.Functions.push_back(
+        {Handle, Kernel, KernelName, AnnotationTable});
   }
 
   void registerVar(void *Handle, const void *HostAddr, const char *VarName,

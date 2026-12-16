@@ -2,6 +2,7 @@
 # dependencies for building tests.
 set(PROTEUS_PASS_SOURCES
   ${PROJECT_SOURCE_DIR}/src/pass/AnnotationHandler.cpp
+  ${PROJECT_SOURCE_DIR}/src/pass/AnnotationManifest.cpp
   ${PROJECT_SOURCE_DIR}/src/pass/LambdaAnalysis.cpp
   ${PROJECT_SOURCE_DIR}/src/pass/ProteusPass.cpp
   ${PROJECT_SOURCE_DIR}/src/pass/ValueTracer.cpp

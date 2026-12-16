@@ -29,21 +29,4 @@ JitEngine::JitEngine() {
   }
 }
 
-SmallVector<RuntimeConstant> JitEngine::getRuntimeConstantValues(
-    void **Args, ArrayRef<RuntimeConstantInfo *> RCInfoArray) {
-  TIMESCOPE(JitEngine, getRuntimeConstantValues);
-
-  SmallVector<RuntimeConstant> RCVec;
-  RCVec.reserve(RCInfoArray.size());
-  for (const auto *RCInfo : RCInfoArray) {
-    PROTEUS_DBG(Logger::logs("proteus")
-                << "RC Index " << RCInfo->ArgInfo.Pos << " Type "
-                << toString(RCInfo->ArgInfo.Type) << " ");
-
-    RCVec.emplace_back(dispatchGetRuntimeConstantValue(Args, *RCInfo));
-  }
-
-  return RCVec;
-}
-
 } // namespace proteus

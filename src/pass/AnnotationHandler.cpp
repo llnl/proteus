@@ -21,48 +21,6 @@
 
 namespace proteus {
 
-namespace helpers {
-#if defined(_WIN32)
-#include <tlhelp32.h>
-#include <windows.h>
-#else
-#include <sys/types.h>
-#include <unistd.h>
-#endif
-
-static uint32_t getParentProcessId() {
-#if defined(_WIN32)
-  DWORD pid = GetCurrentProcessId();
-  uint32_t ppid = 0;
-  HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (h == INVALID_HANDLE_VALUE)
-    return 0;
-  PROCESSENTRY32 pe;
-  pe.dwSize = sizeof(pe);
-  if (Process32First(h, &pe)) {
-    do {
-      if (pe.th32ProcessID == pid) {
-        ppid = pe.th32ParentProcessID;
-        break;
-      }
-    } while (Process32Next(h, &pe));
-  }
-  CloseHandle(h);
-  return ppid;
-#else
-  return static_cast<uint32_t>(getppid());
-#endif
-}
-
-[[maybe_unused]] static uint32_t getProcessId() {
-#if defined(_WIN32)
-  return static_cast<uint32_t>(GetCurrentProcessId());
-#else
-  return static_cast<uint32_t>(getpid());
-#endif
-}
-} // namespace helpers
-
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
@@ -120,8 +78,6 @@ static void requireEntryBlock(const Instruction *AnnotCall) {
         "Expected instrumentation annotation to be in the entry basic block");
 }
 
-/// If the object V was initialized by a memcpy from an argument before the
-/// annotation call, return that argument.
 static Argument *findMemcpySourceArg(Value *V, const Instruction *AnnotCall) {
   const BasicBlock &EntryBB = AnnotCall->getFunction()->getEntryBlock();
   // AMDGPU IR may pass by-value objects to jit_object through an addrspacecast
@@ -143,8 +99,6 @@ static Argument *findMemcpySourceArg(Value *V, const Instruction *AnnotCall) {
   return nullptr;
 }
 
-/// Trace V, an operand of the annotation call CB, to an argument of the
-/// enclosing function. On failure, report a diagnostic and return null.
 static Argument *traceToArgument(CallBase &CB, StringRef Annotation,
                                  StringRef What, Value *V) {
   if (Argument *Arg = findMemcpySourceArg(V, &CB))
@@ -190,17 +144,6 @@ static void reportUnsupportedDeviceFunction(CallBase &CB, StringRef Annotation,
              "not in other device functions; remove the annotation";
   }
   reportAnnotationError(CB, Annotation, Reason);
-}
-
-/// Annotations are accepted in kernels (device compilation) and in host
-/// functions (host compilation). Returns false, after reporting, for any
-/// other function.
-static bool checkAnnotationContext(Module &M, CallBase &CB,
-                                   StringRef Annotation, Value *V) {
-  if (!isDeviceCompilation(M) || isDeviceKernel(CB.getFunction()))
-    return true;
-  reportUnsupportedDeviceFunction(CB, Annotation, V);
-  return false;
 }
 
 static SmallPtrSet<Argument *, 16>
@@ -323,9 +266,7 @@ tryGatherCoercedArguments(Value *Obj, const Instruction *AnnotCall) {
   return CoercedArgs;
 }
 
-static RuntimeConstantInfo
-createVectorRuntimeConstantInfo(RuntimeConstantType RCType,
-                                const Argument *Arg) {
+static AnnotationRecord createVectorRecord(const Argument *Arg) {
   VectorType *VecTy = dyn_cast<VectorType>(Arg->getType());
   if (!VecTy)
     reportFatalError("Expected vector type");
@@ -337,9 +278,9 @@ createVectorRuntimeConstantInfo(RuntimeConstantType RCType,
 
   Type *EltTy = VecTy->getElementType();
   RuntimeConstantType EltRCType = convertTypeToRuntimeConstantType(EltTy);
-  RuntimeConstantInfo RCI{RCType, static_cast<int32_t>(Arg->getArgNo()),
-                          NumElts, EltRCType};
-  return RCI;
+  return makeInPlaceArrayRecord(RuntimeConstantType::VECTOR,
+                                static_cast<int32_t>(Arg->getArgNo()),
+                                EltRCType, NumElts);
 }
 
 static bool isLambdaFunctorWrapperOperator(const Function &F) {
@@ -348,12 +289,207 @@ static bool isLambdaFunctorWrapperOperator(const Function &F) {
          StringRef{DemangledName}.contains("::operator()");
 }
 
+static void addRecord(SmallVectorImpl<AnnotationRecord> &Records,
+                      const AnnotationRecord &R) {
+  for (const AnnotationRecord &Existing : Records)
+    if (Existing.LambdaID == R.LambdaID && Existing.Slot == R.Slot &&
+        Existing.Type == R.Type)
+      reportFatalError("Duplicate JIT annotation for argument (0-index): " +
+                       std::to_string(R.Slot));
+  Records.push_back(R);
+}
+
+namespace {
+
+enum AnnotationContext : unsigned {
+  KernelContext = 1,
+  HostFunctionContext = 2,
+  DeviceFunctionContext = 4,
+};
+
+using BuildFn = bool (*)(CallBase &, SmallVectorImpl<AnnotationRecord> &);
+
+struct AnnotationKindDesc {
+  StringRef Marker;
+  unsigned Contexts;
+  BuildFn Build;
+};
+
+} // namespace
+
+static AnnotationContext getAnnotationContext(Module &M, Function &F) {
+  if (!isDeviceCompilation(M))
+    return HostFunctionContext;
+  return isDeviceKernel(&F) ? KernelContext : DeviceFunctionContext;
+}
+
+static bool buildScalar(CallBase &CB, SmallVectorImpl<AnnotationRecord> &Out) {
+  assert(CB.arg_size() == 1 && "Expected single argument");
+  Argument *Arg =
+      traceToArgument(CB, "proteus::jit_arg", "the value", CB.getArgOperand(0));
+  if (!Arg)
+    return false;
+
+  Out.push_back(
+      makeScalarRecord(convertTypeToRuntimeConstantType(Arg->getType()),
+                       static_cast<int32_t>(Arg->getArgNo())));
+  return true;
+}
+
+static bool buildArray(CallBase &CB, SmallVectorImpl<AnnotationRecord> &Out) {
+  assert(CB.arg_size() == 3 &&
+         "Expected three arguments (value, size, element)");
+  auto *V = CB.getArgOperand(0);
+  auto *Size = CB.getArgOperand(1);
+  auto *Elt = CB.getArgOperand(2);
+
+  Argument *Arg =
+      traceToArgument(CB, "proteus::jit_array", "the array pointer", V);
+  if (!Arg)
+    return false;
+
+  int32_t ArgNo = Arg->getArgNo();
+  RuntimeConstantType EltType =
+      convertTypeToRuntimeConstantType(Elt->getType());
+  if (auto *ConstInt = dyn_cast<ConstantInt>(Size)) {
+    int32_t NumElts = ConstInt->getZExtValue();
+    Out.push_back(makeArrayRecord(ArgNo, EltType, NumElts));
+    return true;
+  }
+
+  Argument *NumEltsArg =
+      traceToArgument(CB, "proteus::jit_array", "the element count", Size);
+  if (!NumEltsArg)
+    return false;
+
+  Out.push_back(makeArrayRecord(
+      ArgNo, EltType, convertTypeToRuntimeConstantType(NumEltsArg->getType()),
+      NumEltsArg->getArgNo()));
+  return true;
+}
+
+static bool buildObject(CallBase &CB, SmallVectorImpl<AnnotationRecord> &Out) {
+  assert(CB.arg_size() == 2 && "Expected two arguments (value, size)");
+  auto *Ptr = CB.getArgOperand(0);
+  auto *SizeV = CB.getArgOperand(1);
+
+  Argument *Arg = findMemcpySourceArg(Ptr, &CB);
+  if (!Arg && !isa<AllocaInst>(stripAllCasts(Ptr))) {
+    Arg = traceToArgument(CB, "proteus::jit_object", "the object pointer", Ptr);
+    if (!Arg)
+      return false;
+  }
+
+  if (Arg) {
+    ConstantInt *SizeCI = dyn_cast<ConstantInt>(SizeV);
+    if (!SizeCI)
+      reportFatalError("Expected constant for the size argument of "
+                       "proteus::jit_object");
+    int32_t Size = SizeCI->getZExtValue();
+
+    // A byref or byval argument already points directly to the object.
+    bool PassByValue = Arg->hasByRefAttr() || Arg->hasByValAttr();
+    Out.push_back(makeObjectRecord(Arg->getArgNo(), Size, PassByValue));
+    return true;
+  }
+
+  // The ABI can split a by-value object across several scalar arguments.
+  SmallPtrSet<Argument *, 16> CoercedArgs = tryGatherCoercedArguments(Ptr, &CB);
+  if (CoercedArgs.empty())
+    reportFatalError(
+        "Expected non-null argument. Possible cause: "
+        "proteus::jit_object "
+        "argument is not an argument of the enclosing function and "
+        "coercion could not be detected.");
+
+  for (Argument *CArg : CoercedArgs) {
+    RuntimeConstantType RCType =
+        convertTypeToRuntimeConstantType(CArg->getType());
+    int32_t ArgNo = CArg->getArgNo();
+    if (isScalarRuntimeConstantType(RCType)) {
+      Out.push_back(makeScalarRecord(RCType, ArgNo));
+    } else if (RCType == RuntimeConstantType::STATIC_ARRAY) {
+      int32_t NumElts = CArg->getType()->getArrayNumElements();
+      Type *EltTy = CArg->getType()->getArrayElementType();
+      Out.push_back(makeInPlaceArrayRecord(
+          RCType, ArgNo, convertTypeToRuntimeConstantType(EltTy), NumElts));
+    } else if (RCType == RuntimeConstantType::VECTOR) {
+      Out.push_back(createVectorRecord(CArg));
+    } else {
+      reportFatalError("Expected scalar or static array type for "
+                       "argument " +
+                       std::to_string(ArgNo));
+    }
+  }
+  return true;
+}
+
+static const AnnotationKindDesc AnnotationKinds[] = {
+    {"proteus::jit_arg", KernelContext | HostFunctionContext, buildScalar},
+    {"proteus::jit_array", KernelContext | HostFunctionContext, buildArray},
+    {"proteus::jit_object", KernelContext | HostFunctionContext, buildObject},
+};
+
+void AnnotationHandler::parseMarkerAnnotations(RecordMap &Records) {
+  for (const AnnotationKindDesc &Kind : AnnotationKinds) {
+    SmallPtrSet<Function *, 32> Markers;
+    for (auto &F : M.getFunctionList()) {
+      std::string DemangledName = demangle(F.getName().str());
+      if (StringRef{DemangledName}.contains(Kind.Marker))
+        Markers.insert(&F);
+    }
+    if (Markers.empty())
+      continue;
+
+    SmallVector<CallBase *> CallsToDelete;
+    for (Function *MarkerF : Markers) {
+      for (User *Usr : MarkerF->users()) {
+        CallBase *CB = dyn_cast<CallBase>(Usr);
+        if (!CB)
+          continue;
+
+        if (CB->getNumUses() != 0)
+          reportFatalError("Expected zero uses of the annotation function");
+
+        CallsToDelete.push_back(CB);
+
+        Function *JitFunction = CB->getFunction();
+        if (!(Kind.Contexts & getAnnotationContext(M, *JitFunction))) {
+          reportUnsupportedDeviceFunction(*CB, Kind.Marker,
+                                          CB->getArgOperand(0));
+          continue;
+        }
+        requireEntryBlock(CB);
+
+        SmallVector<AnnotationRecord, 4> NewRecords;
+        if (!Kind.Build(*CB, NewRecords))
+          continue;
+
+        auto &FnRecords = Records[JitFunction];
+        for (const AnnotationRecord &R : NewRecords)
+          addRecord(FnRecords, R);
+      }
+    }
+
+    // At -O0, surviving markers can trigger manifest generation during LTO,
+    // when the merged module has no source file.
+    for (CallBase *CB : CallsToDelete)
+      CB->eraseFromParent();
+
+    for (Function *MarkerF : Markers)
+      MarkerF->eraseFromParent();
+
+    if (verifyModule(M, &errs()))
+      reportFatalError("Broken JIT module found, compilation aborted!");
+  }
+}
+
 AnnotationHandler::AnnotationHandler(Module &M) : M(M), Types(M) {}
 
 void AnnotationHandler::parseAnnotations(
     MapVector<Function *, JitFunctionInfo> &JitFunctionInfoMap,
     const DenseMap<Value *, GlobalVariable *> &StubToKernelMap,
-    bool ForceJitAnnotateAll) {
+    bool ForceJitAnnotateAll, DeviceManifest &Manifest) {
   auto AttachMetadata = [](Function &F) {
     // Add metadata to JIT compiled functions so that they are identifiable
     // by HIP LTO when assembling JIT modules from the linked LTO module.
@@ -385,715 +521,87 @@ void AnnotationHandler::parseAnnotations(
 
   // Parse any proteus::jit_arg, proteus::jit_array, proteus::jit_object
   // annotations.
-  SmallPtrSet<Function *, 32> JitArgAnnotations;
-  SmallPtrSet<Function *, 32> JitArrayAnnotations;
-  SmallPtrSet<Function *, 32> JitObjectAnnotations;
-  for (auto &F : M.getFunctionList()) {
-    std::string DemangledName = demangle(F.getName().str());
-    if (StringRef{DemangledName}.contains("proteus::jit_arg"))
-      JitArgAnnotations.insert(&F);
-    if (StringRef{DemangledName}.contains("proteus::jit_array"))
-      JitArrayAnnotations.insert(&F);
-    if (StringRef{DemangledName}.contains("proteus::jit_object")) {
-      JitObjectAnnotations.insert(&F);
-    }
-  }
-
-  MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>> RCInfoMap;
-  if (!JitArgAnnotations.empty())
-    parseJitArgAnnotations(JitArgAnnotations, RCInfoMap);
-
-  if (!JitArrayAnnotations.empty())
-    parseJitArrayAnnotations(JitArrayAnnotations, RCInfoMap);
-
-  if (!JitObjectAnnotations.empty())
-    parseJitObjectAnnotations(JitObjectAnnotations, RCInfoMap);
+  RecordMap Records;
+  parseMarkerAnnotations(Records);
 
   // Lastly, parse global annotations and remove them after parsing.
-  parseJitGlobalAnnotations(StubToKernelMap, RCInfoMap);
+  parseJitGlobalAnnotations(StubToKernelMap, Records);
   removeJitGlobalAnnotations();
   removeProteusLambdaAnnotations();
 
-  // If this is device compilation the pass emits a JSON file that stores this
-  // information for the host compilation pass to parse for instrumentation.
-  // Otherwise, it is host compilation and attempts to parse the JSON manifest
-  // file.  The JSON file is uniquely named using the TU unique file ID.
-  if (isDeviceCompilation(M)) {
-    if (!RCInfoMap.empty())
-      createDeviceManifestFile(RCInfoMap);
-  } else {
-    parseManifestFileAnnotations(StubToKernelMap, RCInfoMap);
-  }
+  if (isDeviceCompilation(M))
+    addKernelRecordsToManifest(Records, Manifest);
+  else
+    parseManifestRecords(StubToKernelMap, Manifest, Records);
 
-  // Populate the JitFunctionInfoMap using the runtime constant info map, which
-  // gathers all annotations parsed and from the manifest file.
-  for (auto &[F, RCInfos] : RCInfoMap) {
-    // Sort the runtime constant infos by argument position for determinism.
-    auto RCInfoVec = RCInfos.takeVector();
-    std::sort(RCInfoVec.begin(), RCInfoVec.end());
-
-    JitFunctionInfoMap.insert(
-        {F, JitFunctionInfo{SmallSetVector<RuntimeConstantInfo, 16>{
-                                RCInfoVec.begin(), RCInfoVec.end()},
-                            ""}});
+  for (auto &[F, FnRecords] : Records) {
+    // Keep the emitted table deterministic across compilations.
+    sortRecords(FnRecords);
+    JitFunctionInfoMap.insert({F, JitFunctionInfo{std::move(FnRecords), ""}});
     AttachMetadata(*F);
   }
 }
 
-void AnnotationHandler::parseManifestFileAnnotations(
+static Function *
+findKernelStub(const DenseMap<Value *, GlobalVariable *> &StubToKernelMap,
+               StringRef KernelSym) {
+  for (auto [Stub, KernelSymGV] : StubToKernelMap) {
+    ConstantDataArray *CDA =
+        dyn_cast<ConstantDataArray>(KernelSymGV->getInitializer());
+    if (!CDA)
+      reportFatalError("Expected ConstantDataArray");
+    if (!CDA->isString())
+      reportFatalError("Expected string constant storing the kernel symbol");
+
+    StringRef MappedKernelSym = CDA->getAsCString();
+    if (MappedKernelSym == KernelSym) {
+      Function *F = dyn_cast<Function>(Stub);
+      if (!F)
+        reportFatalError("Expected stub function");
+      return F;
+    }
+  }
+  return nullptr;
+}
+
+void AnnotationHandler::parseManifestRecords(
     const DenseMap<Value *, GlobalVariable *> &StubToKernelMap,
-    MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>> &RCInfoMap) {
-  // Parse the JSON manifest from device compilation, if there exists one, and
-  // update JitFunctionInfoMap.
-  SmallString<64> UniqueFilename = getUniqueManifestFilename();
-  // If there is no manifest file, return early.
-  if (!sys::fs::exists(UniqueFilename))
-    return;
-
-  auto ErrorOrManifestBuf = MemoryBuffer::getFile(UniqueFilename);
-  if (!ErrorOrManifestBuf)
-    reportFatalError("Error reading json manifest file " + UniqueFilename);
-
-  std::unique_ptr<MemoryBuffer> ManifestBuf = std::move(*ErrorOrManifestBuf);
-  auto ExpectedJsonValue = json::parse(ManifestBuf->getBuffer());
-  if (auto E = ExpectedJsonValue.takeError())
-    reportFatalError("Failed to parse json: " + toString(std::move(E)));
-
-  json::Value ManifestValue = *ExpectedJsonValue;
-  json::Object *Manifest = ManifestValue.getAsObject();
-  if (!Manifest)
-    reportFatalError("Failed to parse json: manifest object");
-
-  json::Array *KernelArray = Manifest->getArray("manifest");
-  if (!KernelArray)
-    reportFatalError("Failed to parse json: kernel array");
-
-  for (auto &Entry : *KernelArray) {
-    json::Object *KernelObject = Entry.getAsObject();
-    if (!KernelObject)
-      reportFatalError("Failed parsing json: kernel object");
-
-    auto OptionalKernelSym = KernelObject->getString("symbol");
-    if (!OptionalKernelSym)
-      reportFatalError("Failed parsing json: function symbol");
-
-    StringRef KernelSym = *OptionalKernelSym;
+    const DeviceManifest &Manifest, RecordMap &Records) {
+  for (const auto &[KernelSym, Entry] : Manifest.Kernels) {
+    if (!Entry.Records)
+      continue;
 
     // Find the device stub function searching the StubToKernelMap.
-    Function *F = nullptr;
-    for (auto [Stub, KernelSymGV] : StubToKernelMap) {
-      ConstantDataArray *CDA =
-          dyn_cast<ConstantDataArray>(KernelSymGV->getInitializer());
-      if (!CDA)
-        reportFatalError("Expected ConstantDataArray");
-      if (!CDA->isString())
-        reportFatalError("Expected string constant storing the kernel symbol");
-
-      // Get the value as a CString to avoid including an extra null
-      // terminator character that spuriously fails the following comparison.
-      StringRef MappedKernelSym = CDA->getAsCString();
-      if (MappedKernelSym == KernelSym) {
-        F = dyn_cast<Function>(Stub);
-        if (!F)
-          reportFatalError("Expected stub function");
-        break;
-      }
-    }
-
+    Function *F = findKernelStub(StubToKernelMap, KernelSym);
     if (!F) {
       DEBUG(Logger::logs("proteus-pass")
             << "Warning: missing device stub Function for kernel sym "
-            << KernelSym << " in manifest file: "
-            << UniqueFilename + ", for source file: " << M.getSourceFileName()
-            << ", kernel may be unused" << "\n");
+            << KernelSym << " in the device manifest, for source file: "
+            << M.getSourceFileName() << ", kernel may be unused" << "\n");
       continue;
     }
 
-    json::Array *JsonRCInfoArray = KernelObject->getArray("rc");
-    if (!JsonRCInfoArray)
-      reportFatalError("Failed parsing json: jit args");
-    // Update the RCInfoMap for the stub function proxying the kernel.
-    auto &RCInfos = RCInfoMap[F];
-    for (auto J : *JsonRCInfoArray) {
-      auto CreateRuntimeConstantInfo = [](json::Object *JsonRCDict) {
-        json::Value *ArgV = JsonRCDict->get("arg");
-        if (!ArgV)
-          reportFatalError("Expected arg in runtime constant info");
-        auto OptArgNo = ArgV->getAsInteger();
-        int32_t ArgNo = *OptArgNo;
-
-        json::Value *TypeV = JsonRCDict->get("type");
-        if (!TypeV)
-          reportFatalError("Expected type in runtime constant info");
-        auto OptRCType = TypeV->getAsInteger();
-        RuntimeConstantType RCType =
-            static_cast<RuntimeConstantType>(*OptRCType);
-
-        if (RCType == RuntimeConstantType::ARRAY) {
-          json::Value *EltTypeV = JsonRCDict->get("elt-type");
-          auto OptEltType = EltTypeV->getAsInteger();
-          if (!OptEltType)
-            reportFatalError("Expected elt-type in runtime constant info");
-          RuntimeConstantType EltType =
-              static_cast<RuntimeConstantType>(*OptEltType);
-
-          json::Value *NumEltsV = JsonRCDict->get("num-elts");
-          json::Value *NumEltsPosV = JsonRCDict->get("num-elts-pos");
-          json::Value *NumEltsTypeV = JsonRCDict->get("num-elts-type");
-
-          // Check for semantic errors.
-          if (NumEltsV && NumEltsPosV)
-            reportFatalError(
-                "Setting both NumElts and NumEltsPos is incorrect");
-
-          if (!NumEltsV && !NumEltsPosV)
-            reportFatalError("Either NumElts or NumEltsPos must be set");
-
-          if (NumEltsPosV && !NumEltsTypeV)
-            reportFatalError("NumEltsType must be set if NumEltsPos is set");
-
-          if (!NumEltsPosV && NumEltsTypeV)
-            reportFatalError("NumEltsPos must be set if NumEltsType is set");
-
-          if (NumEltsV) {
-            int32_t NumElts = NumEltsV->getAsInteger().value();
-            return RuntimeConstantInfo{RCType, ArgNo, NumElts, EltType};
-          }
-
-          int32_t NumEltsPos = NumEltsPosV->getAsInteger().value();
-          RuntimeConstantType NumEltsType = static_cast<RuntimeConstantType>(
-              NumEltsTypeV->getAsInteger().value());
-          return RuntimeConstantInfo{RCType, ArgNo, EltType, NumEltsType,
-                                     NumEltsPos};
-        }
-
-        if (RCType == RuntimeConstantType::OBJECT) {
-          json::Value *SizeV = JsonRCDict->get("size");
-          if (!SizeV)
-            reportFatalError("Expected key 'size' type in runtime "
-                             "constant info for object");
-          auto OptSize = SizeV->getAsInteger();
-          if (!OptSize)
-            reportFatalError("Expected key 'size' type is integer");
-          int32_t Size = *OptSize;
-
-          json::Value *PassByValueV = JsonRCDict->get("pass-by-value");
-          if (!PassByValueV)
-            reportFatalError("Expected key 'pass-by-value' type in runtime "
-                             "constant info for object");
-          auto OptPassByValue = PassByValueV->getAsBoolean();
-          if (!OptPassByValue)
-            reportFatalError("Expected key 'pass-by-value' is boolean");
-          bool PassByValue = *OptPassByValue;
-
-          return RuntimeConstantInfo{RCType, ArgNo, Size, PassByValue};
-        }
-
-        return RuntimeConstantInfo{RCType, ArgNo};
-      };
-
-      RuntimeConstantInfo RCI = CreateRuntimeConstantInfo(J.getAsObject());
-      if (!RCInfos.insert(RCI))
-        reportFatalError("Duplicate JIT annotation for argument (0-index): " +
-                         std::to_string(RCI.ArgInfo.Pos));
-    }
+    auto &FnRecords = Records[F];
+    for (const AnnotationRecord &R : *Entry.Records)
+      addRecord(FnRecords, R);
   }
-
-  std::remove(UniqueFilename.c_str());
 }
 
-SmallString<64> AnnotationHandler::getUniqueManifestFilename() {
-  auto TmpPath = std::filesystem::temp_directory_path();
-
-  // Use the parent process id and the unique file id to uniquely identify the
-  // manifest file for a specific compilation, assuming the parent process is
-  // the same for both device and host compilation.
-  return {TmpPath.string(),
-          "/",
-          "proteus-device-manifest-",
-          std::to_string(helpers::getParentProcessId()),
-          "-",
-          getUniqueFileID(M),
-          ".json"};
-}
-
-void AnnotationHandler::appendToGlobalAnnotations(
-    SmallVector<Constant *> &NewAnnotations) {
-  auto *GlobalAnnotations = M.getNamedGlobal("llvm.global.annotations");
-  SmallVector<Constant *> CurrentAnnotations;
-  // If there is an llvm.global.annotations global variable we get the info
-  // and append, otherwise we need to create it.
-  if (GlobalAnnotations) {
-    if (Constant *Init = GlobalAnnotations->getInitializer()) {
-      unsigned N = Init->getNumOperands();
-      CurrentAnnotations.reserve(N + 1);
-      for (unsigned I = 0; I != N; ++I) {
-        CurrentAnnotations.push_back(cast<Constant>(Init->getOperand(I)));
-      }
-    }
-    GlobalAnnotations->eraseFromParent();
-  }
-
-  CurrentAnnotations.insert(CurrentAnnotations.end(), NewAnnotations.begin(),
-                            NewAnnotations.end());
-
-  ArrayType *AT =
-      ArrayType::get(Types.GlobalAnnotationEltTy, CurrentAnnotations.size());
-  Constant *Init = ConstantArray::get(AT, CurrentAnnotations);
-  auto *AnnotationsGV = new GlobalVariable(M, Init->getType(), false,
-                                           GlobalValue::AppendingLinkage, Init,
-                                           "llvm.global.annotations");
-  AnnotationsGV->setSection("llvm.metadata");
-}
-
-Constant *AnnotationHandler::createJitAnnotation(
-    Function *F, const SmallSetVector<RuntimeConstantInfo, 16> &RCInfos) {
-  // llvm.global.annotations entry format:
-  //  ptr: (addrspace 1) Function pointer
-  //  ptr: (addrspace 4) Annotations string
-  //  ptr: (addrspace 4) Source file string
-  //  i32: Line number,
-  //  ptr: (addrspace 1) Arguments pointer
-  IRBuilder<> IRB{M.getContext()};
-  constexpr size_t NumElts = 5;
-  Constant *AnnotationVals[NumElts];
-
-  if (isDeviceCompilation(M)) {
-    constexpr unsigned GlobalAddressSpace = 1;
-    constexpr unsigned ConstantAddressSpace = 4;
-    AnnotationVals[0] = cast<Constant>(
-        IRB.CreateAddrSpaceCast(F, IRB.getPtrTy(GlobalAddressSpace)));
-    AnnotationVals[1] =
-        IRB.CreateGlobalString("jit", ".str", ConstantAddressSpace, &M);
-    AnnotationVals[2] = IRB.CreateGlobalString(M.getSourceFileName(), "",
-                                               ConstantAddressSpace, &M);
-  } else {
-    AnnotationVals[0] = F;
-    AnnotationVals[1] = IRB.CreateGlobalString("jit", ".str", 0, &M);
-    AnnotationVals[2] =
-        IRB.CreateGlobalString(M.getSourceFileName(), "", 0, &M);
-  }
-  // We don't know the line number, hence we store 0.
-  AnnotationVals[3] = IRB.getInt32(0);
-
-  // If there aren't any runtime constant arguments set annotation value to
-  // the null value and return early.
-  if (RCInfos.empty()) {
-    AnnotationVals[4] =
-        Constant::getNullValue(Types.GlobalAnnotationEltTy->getElementType(4));
-
-    Constant *NewAnnotation = ConstantStruct::get(
-        Types.GlobalAnnotationEltTy, ArrayRef{AnnotationVals, NumElts});
-
-    return NewAnnotation;
-  }
-
-  // Create the JIT argument information in long form to include the argument
-  // number and possible size. Each RCInfo will create a global variable
-  // string with key-value pairs to store the information.
-  SmallVector<Type *> RCInfoTypes{RCInfos.size(), Types.PtrTy};
-  StructType *RCInfoStructTy = StructType::get(M.getContext(), RCInfoTypes);
-  SmallVector<Constant *> RCInfoConsts;
-  for (const auto &RCInfo : RCInfos) {
-    json::Object JsonRCDict;
-    JsonRCDict["arg"] = RCInfo.ArgInfo.Pos + 1;
-    JsonRCDict["type"] = static_cast<int32_t>(RCInfo.ArgInfo.Type);
-
-    if (RCInfo.OptArrInfo) {
-      json::Object JsonArrInfo;
-      JsonArrInfo["elt-type"] =
-          static_cast<int32_t>(RCInfo.OptArrInfo->EltType);
-
-      if (RCInfo.OptArrInfo->OptNumEltsRCInfo) {
-        JsonArrInfo["num-elts-type"] =
-            static_cast<int32_t>(RCInfo.OptArrInfo->OptNumEltsRCInfo->Type);
-        JsonArrInfo["num-elts-pos"] = RCInfo.OptArrInfo->OptNumEltsRCInfo->Pos;
-      } else {
-        JsonArrInfo["num-elts"] = RCInfo.OptArrInfo->NumElts;
-      }
-
-      JsonRCDict["arrinfo"] = std::move(JsonArrInfo);
-    }
-
-    if (RCInfo.OptObjInfo) {
-      json::Object JsonObjInfo;
-      JsonObjInfo["size"] = RCInfo.OptObjInfo->Size;
-      JsonObjInfo["pass-by-value"] = RCInfo.OptObjInfo->PassByValue;
-
-      JsonRCDict["objinfo"] = std::move(JsonObjInfo);
-    }
-
-    std::string RCInfoStr;
-    raw_string_ostream OS{RCInfoStr};
-    OS << json::Value(std::move(JsonRCDict));
-
-    if (isDeviceCompilation(M)) {
-      constexpr unsigned ConstAddressSpace = 4;
-      Constant *StrConst =
-          IRB.CreateGlobalString(RCInfoStr, ".str", ConstAddressSpace, &M);
-      RCInfoConsts.push_back(ConstantExpr::getPointerBitCastOrAddrSpaceCast(
-          StrConst, Types.PtrTy));
-    } else
-      RCInfoConsts.push_back(IRB.CreateGlobalString(RCInfoStr, ".str", 0, &M));
-  }
-  Constant *RCInfoInit = ConstantStruct::get(RCInfoStructTy, RCInfoConsts);
-
-  GlobalVariable *RCInfoGV = nullptr;
-  if (isDeviceCompilation(M)) {
-    constexpr unsigned GlobalAddressSpace = 1;
-    RCInfoGV = new GlobalVariable(
-        M, RCInfoInit->getType(), true, GlobalValue::PrivateLinkage, RCInfoInit,
-        ".args", nullptr, llvm::GlobalValue::NotThreadLocal,
-        GlobalAddressSpace);
-  } else {
-    RCInfoGV =
-        new GlobalVariable(M, RCInfoInit->getType(), true,
-                           GlobalValue::PrivateLinkage, RCInfoInit, ".args");
-  }
-  AnnotationVals[4] = RCInfoGV;
-
-  Constant *NewAnnotation = ConstantStruct::get(
-      Types.GlobalAnnotationEltTy, ArrayRef{AnnotationVals, NumElts});
-
-  return NewAnnotation;
-}
-
-void AnnotationHandler::createDeviceManifestFile(
-    MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>> &RCInfoMap) {
-  // Emit JSON file manifest which contains the kernel symbol and
-  // JIT-annotated arguments.
-  SmallString<64> UniqueFilename = getUniqueManifestFilename();
-
-  int FD = -1;
-  std::error_code EC = sys::fs::openFileForWrite(UniqueFilename, FD);
-  if (EC)
-    reportFatalError("Error creating device manifest file: " + UniqueFilename +
-                     ", error: " + EC.message());
-  raw_fd_ostream OS(FD, /*shouldClose=*/true);
-  if (OS.has_error())
-    reportFatalError("Error opening device manifest file: " + UniqueFilename +
-                     ", error: " + OS.error().message());
-
-  json::Object ManifestInfo;
-  json::Array KernelArray;
-
-  for (auto &[F, RCInfos] : RCInfoMap) {
+void AnnotationHandler::addKernelRecordsToManifest(const RecordMap &Records,
+                                                   DeviceManifest &Manifest) {
+  for (const auto &[F, FnRecords] : Records) {
     // Skip non-kernel device functions that were JIT annotated (e.g., a lambda)
     // as their argument handling is independent of the manifest.
     if (!isDeviceKernel(F))
       continue;
-
-    json::Object KernelObject;
-    KernelObject["symbol"] = F->getName();
-
-    json::Array JsonRCInfoArray;
-    for (auto &RCInfo : RCInfos) {
-      json::Object JsonRCDict;
-      JsonRCDict["arg"] = RCInfo.ArgInfo.Pos;
-      JsonRCDict["type"] = static_cast<int32_t>(RCInfo.ArgInfo.Type);
-
-      if (RCInfo.OptArrInfo) {
-        JsonRCDict["elt-type"] =
-            static_cast<int32_t>(RCInfo.OptArrInfo->EltType);
-
-        if (RCInfo.OptArrInfo->OptNumEltsRCInfo) {
-          JsonRCDict["num-elts-type"] =
-              static_cast<int32_t>(RCInfo.OptArrInfo->OptNumEltsRCInfo->Type);
-          JsonRCDict["num-elts-pos"] = RCInfo.OptArrInfo->OptNumEltsRCInfo->Pos;
-        } else {
-          JsonRCDict["num-elts"] = RCInfo.OptArrInfo->NumElts;
-        }
-      }
-
-      if (RCInfo.OptObjInfo) {
-        JsonRCDict["size"] = static_cast<int32_t>(RCInfo.OptObjInfo->Size);
-        JsonRCDict["pass-by-value"] = RCInfo.OptObjInfo->PassByValue;
-      }
-
-      JsonRCInfoArray.push_back(std::move(JsonRCDict));
-    }
-
-    KernelObject["rc"] = std::move(JsonRCInfoArray);
-
-    KernelArray.push_back(std::move(KernelObject));
+    Manifest.Kernels[F->getName().str()].Records.emplace(FnRecords.begin(),
+                                                         FnRecords.end());
   }
-
-  ManifestInfo["manifest"] = std::move(KernelArray);
-
-  OS << formatv("{0:2}", json::Value(std::move(ManifestInfo)));
-  OS.close();
 }
 
-void AnnotationHandler::parseJitArgAnnotations(
-    SmallPtrSetImpl<Function *> &JitArgAnnotations,
-    MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>> &RCInfoMap) {
-  // Iterate over all proteus::jit_arg annotations and store the information
-  // in RCInfoMap.
-  SmallVector<CallBase *> CallsToDelete;
-  for (Function *AnnotationF : JitArgAnnotations) {
-    for (User *Usr : AnnotationF->users()) {
-      CallBase *CB = dyn_cast<CallBase>(Usr);
-      if (!CB)
-        continue;
-
-      if (CB->getNumUses() != 0)
-        reportFatalError("Expected zero uses of the annotation function");
-
-      CallsToDelete.push_back(CB);
-
-      Function *JitFunction = CB->getFunction();
-      assert(CB->arg_size() == 1 && "Expected single argument");
-      auto *V = CB->getArgOperand(0);
-
-      if (!checkAnnotationContext(M, *CB, "proteus::jit_arg", V))
-        continue;
-      requireEntryBlock(CB);
-      Argument *Arg = traceToArgument(*CB, "proteus::jit_arg", "the value", V);
-      if (!Arg)
-        continue;
-
-      auto &ConstantArgs = RCInfoMap[JitFunction];
-      RuntimeConstantType RCType =
-          convertTypeToRuntimeConstantType(Arg->getType());
-      int32_t ArgNo = Arg->getArgNo();
-      RuntimeConstantInfo RCI{
-          RCType,
-          ArgNo,
-      };
-      if (!ConstantArgs.insert(RCI))
-        reportFatalError("Duplicate argument number found: " +
-                         std::to_string(Arg->getArgNo()));
-    }
-  }
-
-  // Remove JitArg annotations and their calls as they are not needed anymore.
-  // Also removing them avoids errors with LTO and O0 compilation: LTO will
-  // find those annotations and attempt to create a manifest which will cause
-  // an error since it is not backed by a source filename.
-  for (CallBase *CB : CallsToDelete)
-    CB->eraseFromParent();
-
-  for (Function *AnnotationF : JitArgAnnotations)
-    AnnotationF->eraseFromParent();
-
-  if (verifyModule(M, &errs()))
-    reportFatalError("Broken JIT module found, compilation aborted!");
-}
-
-void AnnotationHandler::parseJitArrayAnnotations(
-    SmallPtrSetImpl<Function *> &JitArrayAnnotations,
-    MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>> &RCInfoMap) {
-  // Iterate over all proteus::jit_array annotations and store the information
-  // in RCInfoMap.
-  SmallVector<CallBase *> CallsToDelete;
-  for (Function *AnnotationF : JitArrayAnnotations) {
-    for (User *Usr : AnnotationF->users()) {
-      CallBase *CB = dyn_cast<CallBase>(Usr);
-      if (!CB)
-        continue;
-
-      if (CB->getNumUses() != 0)
-        reportFatalError("Expected zero uses of the annotation function");
-
-      CallsToDelete.push_back(CB);
-
-      Function *JitFunction = CB->getFunction();
-      assert(CB->arg_size() == 3 &&
-             "Expected three arguments (value, size, element)");
-      auto *V = CB->getArgOperand(0);
-      auto *Size = CB->getArgOperand(1);
-      auto *Elt = CB->getArgOperand(2);
-
-      if (!checkAnnotationContext(M, *CB, "proteus::jit_array", V))
-        continue;
-      requireEntryBlock(CB);
-      Argument *Arg =
-          traceToArgument(*CB, "proteus::jit_array", "the array pointer", V);
-      if (!Arg)
-        continue;
-
-      auto &ConstantArgs = RCInfoMap[JitFunction];
-      RuntimeConstantType RCType = RuntimeConstantType::ARRAY;
-      int32_t ArgNo = Arg->getArgNo();
-
-      int32_t NumElts = 0;
-      RuntimeConstantType EltType =
-          convertTypeToRuntimeConstantType(Elt->getType());
-      auto *ConstInt = dyn_cast<ConstantInt>(Size);
-      if (ConstInt) {
-        NumElts = ConstInt->getZExtValue();
-
-        RuntimeConstantInfo RCI{RCType, ArgNo, NumElts, EltType};
-        if (!ConstantArgs.insert(RCI))
-          reportFatalError("Duplicate argument number found: " +
-                           std::to_string(Arg->getArgNo()));
-      } else {
-        // Find NumElts corresponding to a runtime constant argument.
-        Argument *NumEltsArg = traceToArgument(*CB, "proteus::jit_array",
-                                               "the element count", Size);
-        if (!NumEltsArg)
-          continue;
-
-        RuntimeConstantType NumEltsType =
-            convertTypeToRuntimeConstantType(NumEltsArg->getType());
-        int32_t NumEltsPos = NumEltsArg->getArgNo();
-
-        RuntimeConstantInfo RCI{RCType, ArgNo, EltType, NumEltsType,
-                                NumEltsPos};
-        if (!ConstantArgs.insert(RCI))
-          reportFatalError("Duplicate argument number found: " +
-                           std::to_string(Arg->getArgNo()));
-      }
-    }
-  }
-
-  // Remove JitArray annotations and their calls as they are not needed
-  // anymore. Also removing them avoids errors with LTO and O0 compilation:
-  // LTO will find those annotations and attempt to create a manifest which
-  // will cause an error since it is not backed by a source filename.
-  for (CallBase *CB : CallsToDelete)
-    CB->eraseFromParent();
-
-  for (Function *AnnotationF : JitArrayAnnotations)
-    AnnotationF->eraseFromParent();
-
-  if (verifyModule(M, &errs()))
-    reportFatalError("Broken JIT module found, compilation aborted!");
-}
-
-void AnnotationHandler::parseJitObjectAnnotations(
-    SmallPtrSetImpl<Function *> &JitObjectAnnotations,
-    MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>> &RCInfoMap) {
-  // Iterate over all proteus::jit_object annotations and store the
-  // information in the JitArgs map.
-  SmallVector<CallBase *> CallsToDelete;
-  for (Function *AnnotationF : JitObjectAnnotations) {
-    for (User *Usr : AnnotationF->users()) {
-      CallBase *CB = dyn_cast<CallBase>(Usr);
-      if (!CB)
-        continue;
-
-      if (CB->getNumUses() != 0)
-        reportFatalError("Expected zero uses of the annotation function");
-
-      CallsToDelete.push_back(CB);
-
-      Function *JitFunction = CB->getFunction();
-      assert(CB->arg_size() == 2 &&
-             "Expected three arguments (value, size, element)");
-      auto *Ptr = CB->getArgOperand(0);
-      auto *SizeV = CB->getArgOperand(1);
-
-      if (!checkAnnotationContext(M, *CB, "proteus::jit_object", Ptr))
-        continue;
-      requireEntryBlock(CB);
-      // An object in a local stack slot is a by-value object: it was either
-      // copied from a by-value argument, or reassembled from coerced
-      // arguments (matched below).
-      Argument *Arg = findMemcpySourceArg(Ptr, CB);
-      if (!Arg && !isa<AllocaInst>(stripAllCasts(Ptr))) {
-        Arg = traceToArgument(*CB, "proteus::jit_object", "the object pointer",
-                              Ptr);
-        if (!Arg)
-          continue;
-      }
-      if (Arg) {
-        // Found originating pointer argument, so create runtime constant info
-        // for the object.
-        int32_t ArgNo = Arg->getArgNo();
-
-        ConstantInt *SizeCI = dyn_cast<ConstantInt>(SizeV);
-        if (!SizeCI)
-          reportFatalError("Expected constant for the size argument of "
-                           "proteus::jit_object");
-        int32_t Size = SizeCI->getZExtValue();
-
-        // If the object argument is passed byref or byval then the argument
-        // is a pointer to the object, otherwise it is a pointer to a pointer
-        // of the object.
-        bool PassByValue =
-            (Arg->hasByRefAttr() || Arg->hasByValAttr()) ? true : false;
-
-        RuntimeConstantType RCType = RuntimeConstantType::OBJECT;
-        RuntimeConstantInfo RCI{RCType, ArgNo, Size, PassByValue};
-
-        auto &ConstantArgs = RCInfoMap[JitFunction];
-        if (!ConstantArgs.insert(RCI))
-          reportFatalError("Duplicate argument number found: " +
-                           std::to_string(ArgNo));
-      } else {
-        // Detect coercion and gather scalar arguments to create runtime
-        // constants infos for those.
-        SmallPtrSet<Argument *, 16> CoercedArgs =
-            tryGatherCoercedArguments(Ptr, CB);
-
-        if (CoercedArgs.empty())
-          reportFatalError(
-              "Expected non-null argument. Possible cause: "
-              "proteus::jit_object "
-              "argument is not an argument of the enclosing function and "
-              "coercion could not be detected.");
-
-        // Create new runtime constants for scalars in coerced arguments.
-        auto &ConstantArgs = RCInfoMap[JitFunction];
-        for (Argument *Arg : CoercedArgs) {
-          RuntimeConstantType RCType =
-              convertTypeToRuntimeConstantType(Arg->getType());
-
-          auto CreateRuntimeConstantInfo = [&RCType, &Arg]() {
-            if (isScalarRuntimeConstantType(RCType)) {
-              RuntimeConstantInfo RCI{RCType,
-                                      static_cast<int32_t>(Arg->getArgNo())};
-              return RCI;
-            }
-
-            if (RCType == RuntimeConstantType::STATIC_ARRAY) {
-              int32_t NumElts = Arg->getType()->getArrayNumElements();
-              Type *EltTy = Arg->getType()->getArrayElementType();
-              RuntimeConstantType EltRCType =
-                  convertTypeToRuntimeConstantType(EltTy);
-              RuntimeConstantInfo RCI{RCType,
-                                      static_cast<int32_t>(Arg->getArgNo()),
-                                      NumElts, EltRCType};
-              return RCI;
-            }
-
-            if (RCType == RuntimeConstantType::VECTOR) {
-              RuntimeConstantInfo RCI =
-                  createVectorRuntimeConstantInfo(RCType, Arg);
-              return RCI;
-            }
-
-            reportFatalError("Expected scalar or static array type for "
-                             "argument " +
-                             std::to_string(Arg->getArgNo()));
-          };
-
-          RuntimeConstantInfo RCI = CreateRuntimeConstantInfo();
-          if (!ConstantArgs.insert(RCI))
-            reportFatalError("Duplicate argument number found: " +
-                             std::to_string(Arg->getArgNo()));
-        }
-      }
-    }
-  }
-
-  // Remove annotations and their calls as they are not needed anymore.  Also
-  // removing them avoids errors with LTO and O0 compilation: LTO will find
-  // those annotations and attempt to create a manifest which will cause an
-  // error since it is not backed by a source filename.
-  for (CallBase *CB : CallsToDelete)
-    CB->eraseFromParent();
-
-  for (Function *AnnotationF : JitObjectAnnotations)
-    AnnotationF->eraseFromParent();
-
-  if (verifyModule(M, &errs()))
-    reportFatalError("Broken JIT module found, compilation aborted!");
-}
-
-static RuntimeConstantInfo parseAttributeJsonRuntimeConstantArray(
-    RuntimeConstantType RCType, int32_t ArgNo, json::Object *JsonArrInfo) {
+static AnnotationRecord parseAttributeJsonArray(RuntimeConstantType RCType,
+                                                int32_t ArgNo,
+                                                json::Object *JsonArrInfo) {
   RuntimeConstantType EltType;
   std::optional<int32_t> OptNumElts = std::nullopt;
   std::optional<int32_t> OptNumEltsPos = std::nullopt;
@@ -1144,19 +652,21 @@ static RuntimeConstantInfo parseAttributeJsonRuntimeConstantArray(
                      "for array info of runtime constant");
 
   if (OptNumElts) {
-    return RuntimeConstantInfo{RCType, ArgNo, *OptNumElts, EltType};
+    if (RCType == RuntimeConstantType::ARRAY)
+      return makeArrayRecord(ArgNo, EltType, *OptNumElts);
+    return makeInPlaceArrayRecord(RCType, ArgNo, EltType, *OptNumElts);
   }
 
-  return RuntimeConstantInfo{RCType, ArgNo, EltType, *OptNumEltsType,
-                             *OptNumEltsPos};
+  if (RCType != RuntimeConstantType::ARRAY)
+    reportFatalError("Expected array runtime constant but type is " +
+                     std::to_string(RCType));
+  return makeArrayRecord(ArgNo, EltType, *OptNumEltsType, *OptNumEltsPos);
 }
 
-static RuntimeConstantInfo parseAttributeJsonRuntimeConstantObject(
-    RuntimeConstantType RCType, int32_t ArgNo, json::Object *JsonObjInfo) {
+static AnnotationRecord parseAttributeJsonObject(int32_t ArgNo,
+                                                 json::Object *JsonObjInfo) {
   int32_t Size;
   bool PassByValue;
-  SmallVector<int32_t> ArgNums;
-  SmallVector<int32_t> Offsets;
 
   for (auto &[K, V] : *JsonObjInfo) {
     if (K == "size") {
@@ -1180,35 +690,12 @@ static RuntimeConstantInfo parseAttributeJsonRuntimeConstantObject(
     reportFatalError("Unsupported key " + K.str());
   }
 
-  return RuntimeConstantInfo{RCType, ArgNo, Size, PassByValue};
-}
-
-static llvm::StringRef getGlobalString(const llvm::GlobalVariable &GV) {
-  if (!GV.hasInitializer())
-    return {};
-
-  const llvm::Constant *Init = GV.getInitializer();
-
-  if (auto *CDS = llvm::dyn_cast<llvm::ConstantDataSequential>(Init)) {
-    if (CDS->isCString())
-      return CDS->getAsCString(); // drops trailing '\0'
-    if (CDS->isString())
-      return CDS->getAsString(); // may include '\0'
-  }
-
-  if (auto *CDA = llvm::dyn_cast<llvm::ConstantDataArray>(Init)) {
-    if (CDA->isCString())
-      return CDA->getAsCString();
-    if (CDA->isString())
-      return CDA->getAsString();
-  }
-
-  return {};
+  return makeObjectRecord(ArgNo, Size, PassByValue);
 }
 
 void AnnotationHandler::parseJitGlobalAnnotations(
     const DenseMap<Value *, GlobalVariable *> &StubToKernelMap,
-    MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>> &RCInfoMap) {
+    RecordMap &Records) {
   auto *GlobalAnnotations = M.getNamedGlobal("llvm.global.annotations");
   if (!GlobalAnnotations)
     return;
@@ -1268,11 +755,10 @@ void AnnotationHandler::parseJitGlobalAnnotations(
     if (Annotation->getAsCString().compare("jit"))
       continue;
 
-    // Get or create the JitFunctionInfo for Fn.
-    auto &RCInfos = RCInfoMap[Fn];
+    auto &FnRecords = Records[Fn];
 
     if (Entry->getOperand(4)->isNullValue()) {
-      RCInfos = {};
+      FnRecords = {};
       continue;
     }
 
@@ -1283,12 +769,9 @@ void AnnotationHandler::parseJitGlobalAnnotations(
           << *Entry->getOperand(4)->getOperand(0)->getType() << "\n");
     auto *AnnotArgs = cast<ConstantStruct>(Entry->getOperand(4)->getOperand(0));
 
-    SmallSetVector<RuntimeConstantInfo, 16> ParsedRuntimeConstantInfo;
-    auto InsertRuntimeConstantInfo = [&ParsedRuntimeConstantInfo](
-                                         const RuntimeConstantInfo &RCI) {
-      if (!ParsedRuntimeConstantInfo.insert(RCI))
-        reportFatalError("Duplicate JIT annotation for argument (0-index): " +
-                         std::to_string(RCI.ArgInfo.Pos));
+    SmallVector<AnnotationRecord, 8> ParsedRecords;
+    auto InsertRecord = [&ParsedRecords](const AnnotationRecord &R) {
+      addRecord(ParsedRecords, R);
     };
 
     for (unsigned int J = 0; J < AnnotArgs->getNumOperands(); ++J) {
@@ -1311,8 +794,7 @@ void AnnotationHandler::parseJitGlobalAnnotations(
               "Expected scalar type for attribute annotation, found " +
               toString(RCType));
 
-        RuntimeConstantInfo RCI{RCType, static_cast<int32_t>(ArgNo)};
-        InsertRuntimeConstantInfo(RCI);
+        InsertRecord(makeScalarRecord(RCType, static_cast<int32_t>(ArgNo)));
       } else {
         auto *CDA = dyn_cast<ConstantDataArray>(C->getOperand(0));
         if (!CDA)
@@ -1354,25 +836,18 @@ void AnnotationHandler::parseJitGlobalAnnotations(
           if (!JsonObjInfo)
             reportFatalError(
                 "Expected 'objinfo' key for runtime constant object");
-          RuntimeConstantInfo RCI = parseAttributeJsonRuntimeConstantObject(
-              RCType, ArgNo, JsonObjInfo);
-          InsertRuntimeConstantInfo(RCI);
+          InsertRecord(parseAttributeJsonObject(ArgNo, JsonObjInfo));
         } else if (RCType == RuntimeConstantType::ARRAY ||
                    RCType == RuntimeConstantType::STATIC_ARRAY) {
           json::Object *JsonArrInfo = RCDict->getObject("arrinfo");
           if (!JsonArrInfo)
             reportFatalError(
                 "Expected 'objinfo' key for runtime constant object");
-          RuntimeConstantInfo RCI = parseAttributeJsonRuntimeConstantArray(
-              RCType, ArgNo, JsonArrInfo);
-          InsertRuntimeConstantInfo(RCI);
+          InsertRecord(parseAttributeJsonArray(RCType, ArgNo, JsonArrInfo));
         } else if (RCType == RuntimeConstantType::VECTOR) {
-          RuntimeConstantInfo RCI =
-              createVectorRuntimeConstantInfo(RCType, Fn->getArg(ArgNo));
-          InsertRuntimeConstantInfo(RCI);
+          InsertRecord(createVectorRecord(Fn->getArg(ArgNo)));
         } else if (isScalarRuntimeConstantType(RCType)) {
-          RuntimeConstantInfo RCI{RCType, ArgNo};
-          InsertRuntimeConstantInfo(RCI);
+          InsertRecord(makeScalarRecord(RCType, ArgNo));
         } else {
           reportFatalError("Unexpected runtime constant type: " +
                            std::to_string(static_cast<int32_t>(RCType)) +
@@ -1381,13 +856,8 @@ void AnnotationHandler::parseJitGlobalAnnotations(
       }
     }
 
-    // Insert RC infos and sort JFI.ConstantArgs for determinism.
-    for (auto &RCInfo : ParsedRuntimeConstantInfo) {
-      if (!RCInfos.insert(RCInfo)) {
-        reportFatalError("Duplicate entry found for arg no " +
-                         std::to_string(RCInfo.ArgInfo.Pos));
-      }
-    }
+    for (auto &R : ParsedRecords)
+      addRecord(FnRecords, R);
   }
 }
 

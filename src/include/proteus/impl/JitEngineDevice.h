@@ -15,6 +15,7 @@
 #include "proteus/Frontend/Dispatcher.h"
 #include "proteus/Init.h"
 #include "proteus/TimeTracing.h"
+#include "proteus/impl/AnnotationGather.h"
 #include "proteus/impl/Cloning.h"
 #include "proteus/impl/CompiledLibrary.h"
 #include "proteus/impl/CompilerAsync.h"
@@ -26,7 +27,6 @@
 #include "proteus/impl/JitEngine.h"
 #include "proteus/impl/JitEngineInfoRegistry.h"
 #include "proteus/impl/LambdaCallsite.h"
-#include "proteus/impl/LambdaRegistry.h"
 #include "proteus/impl/LaunchMemo.h"
 #include "proteus/impl/TransformLambdaSpecialization.h"
 #include "proteus/impl/Utils.h"
@@ -228,35 +228,40 @@ class JITKernelInfo {
   std::optional<void *> Kernel;
   std::unique_ptr<LLVMContext> Ctx;
   std::string Name;
-  ArrayRef<RuntimeConstantInfo *> RCInfoArray;
+  ArrayRef<AnnotationRecord> Records;
   std::optional<std::unique_ptr<Module>> ExtractedModule;
   std::optional<std::unique_ptr<MemoryBuffer>> Bitcode;
   std::optional<std::reference_wrapper<BinaryInfo>> BinInfo;
   std::optional<HashT> StaticHash;
-  // LambdaCalleeInfo optionally contains a vector with all annotated
-  // LambdaFunctorWrapper annotators and thei unique IDs
-  std::optional<SmallVector<uint64_t>> LambdaCalleeInfo;
-  std::optional<LambdaCallsiteLocationMap> LambdaCallsiteLocationInfo;
+  SmallVector<uint64_t> LambdaCalleeIDs;
   // Lets warm launches skip hashing and cache lookups.
   LaunchMemo Memo;
 
+  static SmallVector<uint64_t>
+  collectLambdaCalleeIDs(ArrayRef<AnnotationRecord> Records) {
+    SmallVector<uint64_t> IDs;
+    for (const AnnotationRecord &R : Records)
+      if (R.LambdaID != 0 && !llvm::is_contained(IDs, R.LambdaID))
+        IDs.push_back(R.LambdaID);
+    return IDs;
+  }
+
   // Cache statistics count lookups, so tracing them disables the memo.
-  static LaunchMemo
-  makeLaunchMemo(ArrayRef<RuntimeConstantInfo *> RCInfoArray) {
+  static LaunchMemo makeLaunchMemo(ArrayRef<AnnotationRecord> Records) {
     const Config &C = Config::get();
     if (C.traceCacheStats() || C.traceKernels())
       return LaunchMemo();
-    return LaunchMemo(RCInfoArray);
+    return LaunchMemo(Records);
   }
 
 public:
   JITKernelInfo(void *Kernel, BinaryInfo &BinInfo, char const *Name,
-                ArrayRef<RuntimeConstantInfo *> RCInfoArray)
+                const AnnotationTableHeader *AnnotationTable)
       : Kernel(Kernel), Ctx(std::make_unique<LLVMContext>()), Name(Name),
-        RCInfoArray(RCInfoArray), ExtractedModule(std::nullopt),
-        Bitcode{std::nullopt}, BinInfo(BinInfo), LambdaCalleeInfo(std::nullopt),
-        LambdaCallsiteLocationInfo(std::nullopt),
-        Memo(makeLaunchMemo(RCInfoArray)) {}
+        Records(getAnnotationRecords(AnnotationTable)),
+        ExtractedModule(std::nullopt), Bitcode{std::nullopt}, BinInfo(BinInfo),
+        LambdaCalleeIDs(collectLambdaCalleeIDs(Records)),
+        Memo(makeLaunchMemo(Records)) {}
 
   JITKernelInfo() = default;
   void *getKernel() const {
@@ -265,7 +270,10 @@ public:
   }
   std::unique_ptr<LLVMContext> &getLLVMContext() { return Ctx; }
   const std::string &getName() const { return Name; }
-  ArrayRef<RuntimeConstantInfo *> getRCInfoArray() const { return RCInfoArray; }
+  ArrayRef<AnnotationRecord> getRecords() const { return Records; }
+  const SmallVector<uint64_t> &getLambdaCalleeIDs() const {
+    return LambdaCalleeIDs;
+  }
   bool hasModule() const { return ExtractedModule.has_value(); }
   Module &getModule() const { return *ExtractedModule->get(); }
   BinaryInfo &getBinaryInfo() const { return BinInfo.value(); }
@@ -287,39 +295,6 @@ public:
   }
 
   LaunchMemo &getLaunchMemo() { return Memo; }
-
-  bool hasLambdaCalleeInfo() { return LambdaCalleeInfo.has_value(); }
-  const auto &getLambdaCalleeInfo() { return LambdaCalleeInfo.value(); }
-  void setLambdaCalleeInfo(SmallVector<uint64_t> &&LambdaInfo) {
-    LambdaCalleeInfo = std::move(LambdaInfo);
-  }
-
-  bool hasLambdaCallsiteLocationInfo() const {
-    return LambdaCallsiteLocationInfo.has_value();
-  }
-  const auto &getLambdaCallsiteLocationInfo() const {
-    return LambdaCallsiteLocationInfo.value();
-  }
-  void setLambdaCallsiteLocationInfo(LambdaCallsiteLocationMap &&Info) {
-    LambdaCallsiteLocationInfo = std::move(Info);
-  }
-  void addLambdaCallsiteLocation(uint64_t LambdaID, uint32_t CallsiteIndex,
-                                 LambdaKernelArgLocation Location) {
-    if (!LambdaCallsiteLocationInfo)
-      LambdaCallsiteLocationInfo.emplace();
-
-    auto &Callsites = (*LambdaCallsiteLocationInfo)[LambdaID];
-    auto It = Callsites.find(CallsiteIndex);
-    if (It != Callsites.end()) {
-      if (It->second.KernelArgIndex != Location.KernelArgIndex ||
-          It->second.Offset != Location.Offset ||
-          It->second.StorageType != Location.StorageType)
-        reportFatalError("Conflicting lambda callsite location for lambda " +
-                         std::to_string(LambdaID));
-      return;
-    }
-    Callsites[CallsiteIndex] = Location;
-  }
 };
 
 template <typename ImplT> struct DeviceTraits;
@@ -479,11 +454,7 @@ public:
                          const char *ModuleId);
   void finalizeRegistration();
   void registerFunction(void *Handle, void *Kernel, char *KernelName,
-                        ArrayRef<RuntimeConstantInfo *> RCInfoArray);
-  void registerLambdaCallsiteLocation(void *Kernel, uint64_t LambdaID,
-                                      uint32_t CallsiteIndex,
-                                      uint32_t KernelArgIndex, int64_t Offset,
-                                      RuntimeConstantType StorageType);
+                        const AnnotationTableHeader *AnnotationTable);
 
   std::unordered_map<std::string, FatbinWrapperT *> ModuleIdToFatBinary;
   std::unordered_map<const void *, BinaryInfo> HandleToBinaryInfo;
@@ -538,7 +509,7 @@ protected:
 
       for (auto &Func : FatbinInfo.Functions)
         registerFunction(Handle, Func.Kernel, Func.KernelName,
-                         Func.RCInfoArray);
+                         Func.AnnotationTable);
 
       for (auto &Var : FatbinInfo.Vars)
         registerVar(Var.Handle, Var.VarName, Var.HostAddr, Var.VarSize);
@@ -568,8 +539,6 @@ protected:
   std::string DeviceArch;
 
   DenseMap<const void *, JITKernelInfo> JITKernelInfoMap;
-  DenseMap<const void *, LambdaCallsiteLocationMap>
-      PendingLambdaCallsiteLocationInfo;
   std::unique_ptr<CompilerAsync> AsyncCompiler;
 };
 
@@ -583,32 +552,27 @@ JitEngineDevice<ImplT>::compileAndRun(
   auto &BinInfo = KernelInfo.getBinaryInfo();
   const auto &CGConfig = Config::get().getCGConfig(KernelInfo.getName());
 
+  static thread_local LaunchValues Values;
+  Values.clear();
+  gather(KernelInfo.getRecords(), KernelArgs, Values);
+
   LaunchMemo &Memo = KernelInfo.getLaunchMemo();
   if (Memo.isEnabled()) {
-    Memo.encode(KernelArgs, GridDim, BlockDim, getJITPassPluginGeneration(),
-                CGConfig, LambdaRegistry::instance().peekDeviceLaunchInfo());
+    Memo.encode(Values.ArgRCs, GridDim, BlockDim, getJITPassPluginGeneration(),
+                CGConfig, Values.CallsiteRCs);
     if (void *KernelFunc = Memo.lookup()) {
-      LambdaRegistry::instance().clearDeviceLaunchInfo();
       return launchKernelFunction(
           reinterpret_cast<KernelFunction_t>(KernelFunc), GridDim, BlockDim,
           KernelArgs, ShmemSize, Stream);
     }
   }
 
-  SmallVector<RuntimeConstant> RCVec =
-      getRuntimeConstantValues(KernelArgs, KernelInfo.getRCInfoArray());
+  const SmallVector<RuntimeConstant> &RCVec = Values.ArgRCs;
 
-  const auto &LaunchInfo = LambdaRegistry::instance().peekDeviceLaunchInfo();
-  SmallVector<uint64_t> LambdaCalleeInfoToSpecialize(
-      LaunchInfo.LambdaCalleeInfo.begin(), LaunchInfo.LambdaCalleeInfo.end());
+  const SmallVector<uint64_t> &LambdaCalleeInfoToSpecialize =
+      KernelInfo.getLambdaCalleeIDs();
   const LambdaCallsiteRuntimeConstantsMap &LambdaJitValuesMap =
-      LaunchInfo.CallsiteRuntimeConstants;
-  // Clear this launch's lambda state on every return path.
-  struct ClearLaunchInfoOnExit {
-    ~ClearLaunchInfoOnExit() {
-      LambdaRegistry::instance().clearDeviceLaunchInfo();
-    }
-  } ClearOnExit;
+      Values.CallsiteRCs;
   // Determine the hash based on dimension specialization.  If we do not
   // specialize IR based on grid dimensions, avoid hashing on those to
   // eliminate repeated compilation overhead.
@@ -752,7 +716,7 @@ template <typename ImplT> void JitEngineDevice<ImplT>::finalizeRegistration() {
 template <typename ImplT>
 void JitEngineDevice<ImplT>::registerFunction(
     void *Handle, void *Kernel, char *KernelName,
-    ArrayRef<RuntimeConstantInfo *> RCInfoArray) {
+    const AnnotationTableHeader *AnnotationTable) {
   PROTEUS_DBG(Logger::logs("proteus") << "Register function " << Kernel
                                       << " To Handle " << Handle << "\n");
   // NOTE: HIP RDC might call multiple times the registerFunction for the same
@@ -776,28 +740,7 @@ void JitEngineDevice<ImplT>::registerFunction(
               << Handle << "\n");
 
   JITKernelInfoMap[Kernel] =
-      JITKernelInfo{Kernel, BinInfo, KernelName, RCInfoArray};
-  auto PendingIt = PendingLambdaCallsiteLocationInfo.find(Kernel);
-  if (PendingIt != PendingLambdaCallsiteLocationInfo.end()) {
-    JITKernelInfoMap[Kernel].setLambdaCallsiteLocationInfo(
-        std::move(PendingIt->second));
-    PendingLambdaCallsiteLocationInfo.erase(PendingIt);
-  }
-}
-
-template <typename ImplT>
-void JitEngineDevice<ImplT>::registerLambdaCallsiteLocation(
-    void *Kernel, uint64_t LambdaID, uint32_t CallsiteIndex,
-    uint32_t KernelArgIndex, int64_t Offset, RuntimeConstantType StorageType) {
-  LambdaKernelArgLocation Location{KernelArgIndex, Offset, StorageType};
-  auto It = JITKernelInfoMap.find(Kernel);
-  if (It == JITKernelInfoMap.end()) {
-    PendingLambdaCallsiteLocationInfo[Kernel][LambdaID][CallsiteIndex] =
-        Location;
-    return;
-  }
-
-  It->second.addLambdaCallsiteLocation(LambdaID, CallsiteIndex, Location);
+      JITKernelInfo{Kernel, BinInfo, KernelName, AnnotationTable};
 }
 
 template <typename ImplT>

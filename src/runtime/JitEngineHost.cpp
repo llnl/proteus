@@ -12,10 +12,9 @@
 
 #include "proteus/impl/JitEngineHost.h"
 #include "proteus/CompilerInterfaceTypes.h"
-#include "proteus/impl/CompilerInterfaceRuntimeConstantInfo.h"
+#include "proteus/impl/AnnotationGather.h"
 #include "proteus/impl/CoreLLVM.h"
 #include "proteus/impl/Frontend/DispatcherHost.h"
-#include "proteus/impl/LambdaRegistry.h"
 #include "proteus/impl/TransformArgumentSpecialization.h"
 #include "proteus/impl/TransformLambdaSpecialization.h"
 #include <optional>
@@ -42,24 +41,6 @@
 using namespace proteus;
 using namespace llvm;
 using namespace llvm::orc;
-
-namespace {
-
-DenseMap<int, proteus::RuntimeConstant>
-collectCurrentLambdaJitValues(std::optional<uint64_t> FunctorID) {
-  DenseMap<int, proteus::RuntimeConstant> EmptyMap{};
-
-  if (!FunctorID)
-    return EmptyMap;
-
-  auto VariantOpt = LambdaRegistry::instance().getHostJitVariant(*FunctorID);
-  if (!VariantOpt || VariantOpt->empty())
-    return EmptyMap;
-
-  return *VariantOpt;
-}
-
-} // namespace
 
 JitEngineHost &JitEngineHost::instance() {
   static JitEngineHost Jit;
@@ -154,8 +135,10 @@ DispatcherHost &JitEngineHost::getDispatcher() {
   return *Dispatch;
 }
 
-void JitEngineHost::specializeIR(Module &M, StringRef FnName, StringRef Suffix,
-                                 ArrayRef<RuntimeConstant> RCArray) {
+void JitEngineHost::specializeIR(
+    Module &M, StringRef FnName, StringRef Suffix,
+    ArrayRef<RuntimeConstant> RCArray,
+    const DenseMap<int32_t, RuntimeConstant> &LambdaJitValuesMap) {
   TIMESCOPE(JitEngineHost, specializeIR);
   Function *F = M.getFunction(FnName);
   assert(F && "Expected non-null function!");
@@ -177,14 +160,9 @@ void JitEngineHost::specializeIR(Module &M, StringRef FnName, StringRef Suffix,
   }
   TransformArgumentSpecialization::transform(M, *F, RCArray);
 
-  auto FunctorID = getFunctionU64Metadata(*F, "proteus.registered_lambda");
-  auto LambdaJitValuesMap = collectCurrentLambdaJitValues(FunctorID);
-
-  if (!LambdaJitValuesMap.empty()) {
+  if (!LambdaJitValuesMap.empty())
     TransformLambdaSpecialization::transformHostFunction(M, *F,
                                                          LambdaJitValuesMap);
-    LambdaRegistry::instance().eraseHostJitVariables(*FunctorID);
-  }
 
   F->setName(FnName + Suffix);
 
@@ -198,18 +176,18 @@ void JitEngineHost::specializeIR(Module &M, StringRef FnName, StringRef Suffix,
 
 void *JitEngineHost::compileAndLink(StringRef FnName, char *IR, int IRSize,
                                     void **Args,
-                                    ArrayRef<RuntimeConstantInfo *> RCInfoArray,
-                                    uint64_t *FunctorIDPtr) {
+                                    ArrayRef<AnnotationRecord> Records) {
   TIMESCOPE(JitEngineHost, compileAndLink);
 
   StringRef StrIR(IR, IRSize);
 
-  SmallVector<RuntimeConstant> RCVec =
-      getRuntimeConstantValues(Args, RCInfoArray);
-  std::optional<uint64_t> FunctorID =
-      FunctorIDPtr ? std::optional<uint64_t>{*FunctorIDPtr} : std::nullopt;
-  DenseMap<int, proteus::RuntimeConstant> LambdaJitValuesMap =
-      collectCurrentLambdaJitValues(FunctorID);
+  LaunchValues Values;
+  gather(Records, Args, Values);
+  const SmallVector<RuntimeConstant> &RCVec = Values.ArgRCs;
+  DenseMap<int32_t, RuntimeConstant> LambdaJitValuesMap;
+  for (const auto &[CallsiteIndex, RCs] : Values.CallsiteRCs)
+    for (const RuntimeConstant &RC : RCs)
+      LambdaJitValuesMap[RC.Pos] = RC;
 
   const auto &CGConfig = Config::get().getCGConfig();
   HashT HashValue = hash(StrIR, FnName, RCVec, LambdaJitValuesMap,
@@ -234,11 +212,8 @@ void *JitEngineHost::compileAndLink(StringRef FnName, char *IR, int IRSize,
 
   // Lookup the function pointer in the code cache.
   void *JitFnPtr = Dispatch.lookupFunction(Name.base(), HashValue);
-  if (JitFnPtr) {
-    if (FunctorID)
-      LambdaRegistry::instance().eraseHostJitVariables(*FunctorID);
+  if (JitFnPtr)
     return JitFnPtr;
-  }
 
   std::unique_ptr<CompiledLibrary> Library =
       Dispatch.lookupCompiledLibrary(HashValue);
@@ -255,7 +230,7 @@ void *JitEngineHost::compileAndLink(StringRef FnName, char *IR, int IRSize,
 
     PROTEUS_DBG(Logger::logfile(HashValue.toString() + ".input.ll", *M));
     // Specialize the module using runtime values.
-    specializeIR(*M, FnName, Suffix, RCVec);
+    specializeIR(*M, FnName, Suffix, RCVec, LambdaJitValuesMap);
     PROTEUS_DBG(Logger::logfile(HashValue.toString() + ".specialized.ll", *M));
 
     Library = std::make_unique<CompiledLibrary>(
@@ -273,8 +248,6 @@ void *JitEngineHost::compileAndLink(StringRef FnName, char *IR, int IRSize,
               << "=== JIT compile: " << FnName << " Mangled " << MangledFnName
               << " RC HashValue " << HashValue.toString() << " Addr "
               << JitFnPtr << "\n");
-  if (FunctorID)
-    LambdaRegistry::instance().eraseHostJitVariables(*FunctorID);
   return JitFnPtr;
 }
 

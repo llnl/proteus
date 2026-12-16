@@ -22,14 +22,7 @@
 #include <type_traits>
 #include <utility>
 
-extern "C" __attribute__((used)) void
-__proteus_register_lambda_runtime_constant(int32_t Type, int32_t Pos,
-                                           int32_t Offset, const void *ValuePtr,
-                                           uint64_t functor_id);
-
 extern "C" void __proteus_take_address(void const *) noexcept;
-extern "C" __attribute__((used)) void
-__proteus_finalize_register(uint64_t Tag) noexcept;
 
 namespace proteus {
 

@@ -20,7 +20,6 @@
 #include <llvm/Target/TargetMachine.h>
 
 #include "proteus/Error.h"
-#include "proteus/impl/CompilerInterfaceRuntimeConstantInfo.h"
 #include "proteus/impl/Config.h"
 #include "proteus/impl/CoreLLVM.h"
 #include "proteus/impl/Hashing.h"
@@ -39,10 +38,6 @@ public:
   void disable() { Config::get().ProteusDisable = true; }
 
 protected:
-  SmallVector<RuntimeConstant>
-  getRuntimeConstantValues(void **KernelArgs,
-                           ArrayRef<RuntimeConstantInfo *> RCInfoArray);
-
   JitEngine();
 };
 
