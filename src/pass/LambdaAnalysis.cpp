@@ -5,14 +5,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-//
-// DESCRIPTION:
-//    Instrument host lambda callsites to register runtime constants.  Record
-//    and instrument the data layout for user-specified jit_variable calls.
-//
-//===----------------------------------------------------------------------===//
 // clang-format off
 #include "LambdaAnalysis.h"
+#include "AnnotationManifest.h"
+#include "AnnotationBuilder.h"
 #include "Helpers.h"
 #include "Types.h"
 
@@ -70,42 +66,9 @@ public:
   LambdaPassImpl(Module &M) : Types(M) {}
 
   bool run(Module &M) {
-    // Attach Metadata nodes corresponding to llvm.global.annotations to
-    // individual function calls.
     addMetadataNodeWithNameFromLLVMGlobal(M, "proteus.wrapper_call");
     addMetadataNodeWithNameFromLLVMGlobal(M, "proteus.register_call");
     addMetadataNodeWithNameFromLLVMGlobal(M, "proteus.register_call_impl");
-
-    // clang-format off
-    // lambda pipeline: LambdaAnalysis sees early LLVM IR emitted at StartEPCallback.
-    // proteus::register_lambda emits a LambdaFunctorWrapper template instantiation
-    // for every lambda passed to register_lambda.  The goal of this analysis
-    // is to determine which slots in a Functor/Lambda's storage will be folded into LLVM
-    // IR at runtime and treated as constants. The analysis uses the following steps:
-    // For the host module, we emit registration of runtime constants directly into the
-    // functor's wrapper operator() method.
-    //  (1) make a DenseSet containing anonymous lambda classes (class.anon type)
-    //      as registered by __proteus_take_address inside __register_lambda_impl.
-    //      Also track functor type --> corresponding class.anon type.  This correspondence
-    //      is unique on a per-module level, and the exact class.anon names vary
-    //      between host and device modules!  Type names are only stable within the module.
-    //  (2) Find jit_variable calls and associate the calls offset with registered,
-    //      class.anon types
-    //  (3) Look at register_lambda calls, identify the call operators of the functors
-    //      from the callsite
-    //      (a) (HOST ONLY) Inject __proteus_register_lambda_runtime_constant into the functor operator()
-    //          IR with the call operator functor ID as the key.  Use the analysis from (2) to
-    //          determine which llvm::Value to pass to the call.
-    // (4) (RUNTIME) (DEVICE) Look at all the call operators within a kernel, replace
-    //     with runtime constants now propagated from the registry.
-    // (5) (RUNTIME) (HOST) For host operator() calls, we trust the values registered
-    //     within the LambdaRegistry by __proteus_register_lambda_runtime_constant, and
-    //     cleanup those values after cache hit/specialization
-    //
-    // NOTE: We need this for both host and device modules, since the runtime
-    // specialization paths expect the function metadata to be present after
-    // cloning/extraction.
-    // clang-format on
 
     DEBUG(Logger::logs("lambda-pass") << "=== Original Host Module\n"
                                       << M << "=== End Original Host Module\n");
@@ -117,20 +80,14 @@ public:
       DenseSet<StructType *> RegisteredLambdaStorageClasses;
       DenseMap<StructType *, StructType *> FunctorTypeToLambdaTypeMap;
       DenseMap<uint64_t, StructType *> FunctorIDToLambdaTypeMap;
-      DenseMap<uint64_t, StructType *> FunctorIDToFunctorTypeMap;
-      mapLambdaTypeToFunctorType(
-          M, RegisteredLambdaStorageClasses, FunctorTypeToLambdaTypeMap,
-          FunctorIDToLambdaTypeMap, FunctorIDToFunctorTypeMap);
+      // Anonymous closure type names are only stable within one module.
+      mapLambdaTypeToFunctorType(M, RegisteredLambdaStorageClasses,
+                                 FunctorTypeToLambdaTypeMap,
+                                 FunctorIDToLambdaTypeMap);
       instrumentJitVariableStructIndex(M, RegisteredLambdaStorageClasses,
                                        LambdaStorageTypeToJitIndices);
       emitLambdaSchemaMetadata(M, LambdaStorageTypeToJitIndices,
                                FunctorIDToLambdaTypeMap);
-      // Note: moving this outside the conditional will add host call to device
-      // code, and break the semantics of the device runtime.  These
-      // modifications can only occur to the Clang-generated host stub
-      registerLambdaRuntimeConstants(M, LambdaStorageTypeToJitIndices,
-                                     FunctorIDToLambdaTypeMap,
-                                     FunctorIDToFunctorTypeMap);
     }
 
     DEBUG(Logger::logs("lambda-pass")
@@ -451,8 +408,7 @@ private:
   void mapLambdaTypeToFunctorType(
       Module &M, DenseSet<StructType *> &RegisteredLambdaStorageClasses,
       DenseMap<StructType *, StructType *> &FunctorTypeToLambdaTypeMap,
-      DenseMap<uint64_t, StructType *> &FunctorIDToLambdaTypeMap,
-      DenseMap<uint64_t, StructType *> &FunctorIDToFunctorTypeMap) {
+      DenseMap<uint64_t, StructType *> &FunctorIDToLambdaTypeMap) {
     SmallVector<Function *> RegisterFunctions;
     constexpr const char *ErrorMsg =
         "Error in Proteus JitInterface API.  Please report this bug at "
@@ -491,25 +447,8 @@ private:
       FunctorTypeToLambdaTypeMap[FunctorType] = AnonClassType;
       if (FunctorID) {
         FunctorIDToLambdaTypeMap[*FunctorID] = AnonClassType;
-        FunctorIDToFunctorTypeMap[*FunctorID] = FunctorType;
       }
     }
-  }
-
-  FunctionCallee getProteusFinalizeCall(Module &M) {
-    FunctionType *FnTy = FunctionType::get(Types.VoidTy, {Types.Int64Ty},
-                                           /*isVarArg=*/false);
-    return M.getOrInsertFunction("__proteus_finalize_register", FnTy);
-  }
-
-  FunctionCallee getJitRegisterLambdaRuntimeConstant(Module &M) {
-    FunctionType *FnTy =
-        FunctionType::get(Types.VoidTy,
-                          {Types.Int32Ty, Types.Int32Ty, Types.Int32Ty,
-                           Types.PtrTy, Types.Int64Ty},
-                          /*isVarArg=*/false);
-    return M.getOrInsertFunction("__proteus_register_lambda_runtime_constant",
-                                 FnTy);
   }
 
   std::optional<RuntimeConstantType> getRCTypeForLLVMType(Type *Ty) {
@@ -540,8 +479,6 @@ private:
     if (LambdaStorageTypeToJitIndices.empty())
       return;
 
-    NamedMDNode *SchemaMD =
-        M.getOrInsertNamedMetadata(LambdaSchemaMetadataName);
     for (const auto &KV : FunctorIDToLambdaTypeMap) {
       uint64_t FunctorID = KV.first;
       auto *LambdaStorageType = KV.second;
@@ -549,6 +486,7 @@ private:
       if (It == LambdaStorageTypeToJitIndices.end())
         continue;
 
+      SmallVector<AnnotationRecord, 4> Records;
       for (const auto &JitVarInfo : It->second) {
         auto *SlotC = dyn_cast<ConstantInt>(JitVarInfo.Slot);
         auto *OffsetC = dyn_cast<ConstantInt>(JitVarInfo.Offset);
@@ -559,20 +497,15 @@ private:
         if (!RCType)
           reportFatalError("Failed to emit lambda schema metadata");
 
-        LLVMContext &Ctx = M.getContext();
-        Metadata *Ops[] = {
-            ConstantAsMetadata::get(
-                ConstantInt::get(Type::getInt64Ty(Ctx), FunctorID)),
-            ConstantAsMetadata::get(
-                ConstantInt::get(Type::getInt32Ty(Ctx),
-                                 static_cast<uint32_t>(SlotC->getZExtValue()))),
-            ConstantAsMetadata::get(ConstantInt::get(
-                Type::getInt32Ty(Ctx),
-                static_cast<uint32_t>(OffsetC->getZExtValue()))),
-            ConstantAsMetadata::get(ConstantInt::get(
-                Type::getInt32Ty(Ctx), static_cast<int32_t>(RCType.value())))};
-        SchemaMD->addOperand(MDNode::get(Ctx, Ops));
+        AnnotationRecord R = makeScalarRecord(
+            *RCType, static_cast<int32_t>(SlotC->getZExtValue()));
+        R.LambdaID = FunctorID;
+        R.Value.ArgIndex = ClosureRelArgIndex;
+        R.Value.FieldOffset = static_cast<int32_t>(OffsetC->getZExtValue());
+        Records.push_back(R);
       }
+      llvm::stable_sort(Records, recordLess);
+      addLambdaRecordsMetadata(M, FunctorID, Records);
     }
   }
 
@@ -672,88 +605,6 @@ private:
         reportFatalError(
             "Analysis found jit_variable callsite outside lambda capture list");
       }
-    }
-  }
-
-  /// Register runtime constants for host lambdas directly at the callsite by
-  /// reading off of the closure pointer using offsets deduced from the
-  /// jit_variable analysis earlier.
-  void registerLambdaRuntimeConstants(
-      Module &M,
-      DenseMap<StructType *, SmallVector<LambdaJitVariableInfo, 16>>
-          &LambdaStorageTypeToJitIndices,
-      DenseMap<uint64_t, StructType *> &FunctorIDToLambdaTypeMap,
-      DenseMap<uint64_t, StructType *> &FunctorIDToFunctorTypeMap) {
-    constexpr const char *ErrorMsg =
-        "Error in LambdaAnalysis pass caused by unexpected Clang LLVM IR "
-        "within LambdaFunctorWrapper.   Please report this bug at "
-        "https://github.com/LLNL/proteus.\n";
-    if (LambdaStorageTypeToJitIndices.empty())
-      return;
-    DEBUG(Logger::logs("lambda-pass")
-          << "registering lambda functions" << "\n");
-    SmallVector<std::pair<Function *, uint64_t>, 16> FunctorOperators;
-    // At the start of the LLVM pipline, the lambda functor operator will
-    // allocate a typed struct corresponding to its storage class.  It will also
-    // call the lambda.
-    findAnnotatedFunctions(M, "proteus.wrapper_call", FunctorOperators);
-    for (auto [Function, ID] : FunctorOperators) {
-      CallBase *LambdaCall = nullptr;
-      for (auto &BB : *Function) {
-        for (Instruction &I : BB) {
-          auto *CB = dyn_cast<CallBase>(&I);
-          if (CB && hasU64Metadata(CB->getCalledFunction(),
-                                   "proteus.registered_lambda"))
-            LambdaCall = CB;
-        }
-      }
-      auto FunctorTypeIt = FunctorIDToFunctorTypeMap.find(ID);
-      auto LambdaTypeIt = FunctorIDToLambdaTypeMap.find(ID);
-      if (!LambdaCall || FunctorTypeIt == FunctorIDToFunctorTypeMap.end() ||
-          LambdaTypeIt == FunctorIDToLambdaTypeMap.end() ||
-          Function->arg_empty())
-        reportFatalError(ErrorMsg);
-      StructType *FunctorStructType = FunctorTypeIt->second;
-      StructType *AnonLambdaStorageType = LambdaTypeIt->second;
-
-      // Insert __proteus_register_lambda_runtime_constant calls for each lambda
-      // type participating in this kernel launch.  The insertion point is right
-      // before lambda launch--since we know we have a valid closure pointer at
-      // this point.
-      constexpr const char *InsertionErrorMsg =
-          "Error in LambdaAnalysis pass caused by unexpected jit_variable "
-          "analysis result.   Please report this bug at "
-          "https://github.com/LLNL/proteus.\n";
-      IRBuilder<> Builder(LambdaCall);
-      Value *LambdaStoragePtr =
-          Builder.CreateStructGEP(FunctorStructType, Function->getArg(0), 0);
-      auto JitVarFn = getJitRegisterLambdaRuntimeConstant(M);
-      auto FinalizeFn = getProteusFinalizeCall(M);
-      auto JitVarIt = LambdaStorageTypeToJitIndices.find(AnonLambdaStorageType);
-      if (JitVarIt == LambdaStorageTypeToJitIndices.end())
-        continue;
-      for (auto JitVarInfo : JitVarIt->getSecond()) {
-        if (!JitVarInfo.Type)
-          reportFatalError(InsertionErrorMsg);
-        ConstantInt *SlotC = dyn_cast<ConstantInt>(JitVarInfo.Slot);
-        if (!SlotC)
-          reportFatalError(InsertionErrorMsg);
-        const auto Idx = SlotC->getZExtValue();
-        Type *FieldType = AnonLambdaStorageType->getElementType(Idx);
-        auto ProteusRCType = getRCTypeForLLVMType(FieldType);
-        if (!ProteusRCType)
-          reportFatalError(InsertionErrorMsg);
-
-        Value *FieldPtr = Builder.CreateStructGEP(AnonLambdaStorageType,
-                                                  LambdaStoragePtr, Idx);
-        Builder.CreateCall(
-            JitVarFn,
-            {Builder.getInt32(static_cast<int32_t>(ProteusRCType.value())),
-             Builder.getInt32(Idx), JitVarInfo.Offset, FieldPtr,
-             Builder.getInt64(ID)});
-      }
-      // Insert the finalize call
-      Builder.CreateCall(FinalizeFn, {Builder.getInt64(ID)});
     }
   }
 };

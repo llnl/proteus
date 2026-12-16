@@ -16,7 +16,6 @@
 #include "proteus/impl/CoreLLVM.h"
 #include "proteus/impl/Debug.h"
 #include "proteus/impl/LambdaCallsite.h"
-#include "proteus/impl/LambdaRegistry.h"
 #include "proteus/impl/Utils.h"
 
 #include <llvm/ADT/STLExtras.h>
@@ -71,8 +70,7 @@ inline Constant *getConstant(LLVMContext &Ctx, Type *ArgType,
 
 class TransformLambdaSpecialization {
 private:
-  using JitVariantMap = LambdaRegistry::JitVariantMap;
-  using JitVariantVec = LambdaRegistry::JitVariantVec;
+  using JitVariantMap = DenseMap<int32_t, RuntimeConstant>;
 
   static void
   collectWrapperCallsites(Function &FunctorOperatorFunction,
@@ -277,10 +275,10 @@ private:
 
   static void specializeCallOperator(Module &M, Function &CallOp,
                                      const JitVariantMap &RCMap) {
-    if (CallOp.arg_empty())
+    auto *LambdaClass = getLambdaThisArg(CallOp);
+    if (!LambdaClass)
       return;
 
-    auto *LambdaClass = CallOp.getArg(0);
     PROTEUS_DBG(Logger::logs("proteus")
                 << "[LambdaSpec] Function: " << CallOp.getName()
                 << " RCVec size " << RCMap.size() << "\n");
@@ -293,193 +291,7 @@ private:
     }
   }
 
-  static inline RuntimeConstant readRuntimeConstantFromKernelArgs(
-      void *const *KernelArgs, uint32_t KernelArgIndex,
-      int64_t LambdaStorageBasePointerOffset, RuntimeConstantType StorageType,
-      RuntimeConstantType Type, int32_t Pos, int32_t RCOffset) {
-    if (!KernelArgs)
-      reportFatalError("KernelArgs is null");
-    if (LambdaStorageBasePointerOffset < 0)
-      reportFatalError("Negative KernelByteOffset");
-
-    auto *Base = static_cast<const unsigned char *>(KernelArgs[KernelArgIndex]);
-    if (!Base)
-      reportFatalError("KernelArgs[KernelArgIndex] is null");
-
-    const unsigned char *StorageBase = nullptr;
-    if (StorageType == RuntimeConstantType::NONE) {
-      StorageBase = Base + static_cast<size_t>(LambdaStorageBasePointerOffset);
-    } else {
-      const unsigned char *IndirectStoragePtr =
-          Base + static_cast<size_t>(LambdaStorageBasePointerOffset);
-      uintptr_t StorageAddr = 0;
-      switch (StorageType) {
-      case RuntimeConstantType::INT64: {
-        uint64_t Bits = 0;
-        std::memcpy(&Bits, IndirectStoragePtr, sizeof(Bits));
-        StorageAddr = static_cast<uintptr_t>(Bits);
-        break;
-      }
-      case RuntimeConstantType::PTR: {
-        void *PtrVal = nullptr;
-        std::memcpy(&PtrVal, IndirectStoragePtr, sizeof(PtrVal));
-        StorageAddr = reinterpret_cast<uintptr_t>(PtrVal);
-        break;
-      }
-      default:
-        reportFatalError("Unsupported kernel lambda storage type");
-      }
-      StorageBase = reinterpret_cast<const unsigned char *>(StorageAddr);
-      if (!StorageBase)
-        reportFatalError("Null indirect kernel lambda storage pointer");
-    }
-
-    const unsigned char *Ptr = StorageBase + static_cast<size_t>(RCOffset);
-
-    RuntimeConstant RC{Type, Pos, RCOffset};
-
-    switch (Type) {
-    case RuntimeConstantType::BOOL:
-      std::memcpy(&RC.Value.BoolVal, Ptr, sizeof(RC.Value.BoolVal));
-      break;
-    case RuntimeConstantType::INT8:
-      std::memcpy(&RC.Value.Int8Val, Ptr, sizeof(RC.Value.Int8Val));
-      break;
-    case RuntimeConstantType::INT32:
-      std::memcpy(&RC.Value.Int32Val, Ptr, sizeof(RC.Value.Int32Val));
-      break;
-    case RuntimeConstantType::INT64:
-      std::memcpy(&RC.Value.Int64Val, Ptr, sizeof(RC.Value.Int64Val));
-      break;
-    case RuntimeConstantType::FLOAT:
-      std::memcpy(&RC.Value.FloatVal, Ptr, sizeof(RC.Value.FloatVal));
-      break;
-    case RuntimeConstantType::DOUBLE:
-      std::memcpy(&RC.Value.DoubleVal, Ptr, sizeof(RC.Value.DoubleVal));
-      break;
-    case RuntimeConstantType::LONG_DOUBLE:
-      std::memcpy(&RC.Value.LongDoubleVal, Ptr, sizeof(RC.Value.LongDoubleVal));
-      break;
-    case RuntimeConstantType::PTR:
-      std::memcpy(&RC.Value.PtrVal, Ptr, sizeof(RC.Value.PtrVal));
-      break;
-    default:
-      reportFatalError("Unsupported RuntimeConstantType in kernel-arg reader");
-    }
-
-    return RC;
-  }
-
-  static inline RuntimeConstant
-  readRuntimeConstantFromStorage(const void *StorageBasePtr,
-                                 RuntimeConstantType Type, int32_t Pos,
-                                 int32_t RCOffset) {
-    if (!StorageBasePtr)
-      reportFatalError("StorageBasePtr is null");
-    if (RCOffset < 0)
-      reportFatalError("Negative runtime constant offset");
-
-    const unsigned char *Base =
-        static_cast<const unsigned char *>(StorageBasePtr);
-    const unsigned char *Ptr = Base + static_cast<size_t>(RCOffset);
-
-    RuntimeConstant RC{Type, Pos, RCOffset};
-
-    switch (Type) {
-    case RuntimeConstantType::BOOL:
-      std::memcpy(&RC.Value.BoolVal, Ptr, sizeof(RC.Value.BoolVal));
-      break;
-    case RuntimeConstantType::INT8:
-      std::memcpy(&RC.Value.Int8Val, Ptr, sizeof(RC.Value.Int8Val));
-      break;
-    case RuntimeConstantType::INT32:
-      std::memcpy(&RC.Value.Int32Val, Ptr, sizeof(RC.Value.Int32Val));
-      break;
-    case RuntimeConstantType::INT64:
-      std::memcpy(&RC.Value.Int64Val, Ptr, sizeof(RC.Value.Int64Val));
-      break;
-    case RuntimeConstantType::FLOAT:
-      std::memcpy(&RC.Value.FloatVal, Ptr, sizeof(RC.Value.FloatVal));
-      break;
-    case RuntimeConstantType::DOUBLE:
-      std::memcpy(&RC.Value.DoubleVal, Ptr, sizeof(RC.Value.DoubleVal));
-      break;
-    case RuntimeConstantType::LONG_DOUBLE:
-      std::memcpy(&RC.Value.LongDoubleVal, Ptr, sizeof(RC.Value.LongDoubleVal));
-      break;
-    case RuntimeConstantType::PTR:
-      std::memcpy(&RC.Value.PtrVal, Ptr, sizeof(RC.Value.PtrVal));
-      break;
-    default:
-      reportFatalError(
-          "Unsupported RuntimeConstantType in host-storage reader");
-    }
-
-    return RC;
-  }
-
 public:
-  static LambdaCallsiteRuntimeConstants
-  readRuntimeConstantsForCallsite(void *const *KernelArgs,
-                                  const LambdaKernelArgLocation &Location,
-                                  const JitVariantMap &VariantSchema) {
-    LambdaCallsiteRuntimeConstants RuntimeConstants;
-    RuntimeConstants.reserve(VariantSchema.size());
-
-    for (auto [Slot, RC] : VariantSchema) {
-      (void)Slot;
-      RuntimeConstants.push_back(readRuntimeConstantFromKernelArgs(
-          KernelArgs, Location.KernelArgIndex, Location.Offset,
-          Location.StorageType, RC.Type, RC.Pos, RC.Offset));
-    }
-
-    llvm::sort(RuntimeConstants,
-               [](const RuntimeConstant &L, const RuntimeConstant &R) {
-                 return L.Pos < R.Pos;
-               });
-    return RuntimeConstants;
-  }
-
-  static LambdaRegistry::JitVariantVec readRuntimeVariantsFromKernelArgs(
-      void *const *KernelArgs,
-      ArrayRef<LambdaKernelArgLocation> KernelArgLocations,
-      ArrayRef<LambdaRegistry::JitVariantMap> VariantSchemas) {
-    LambdaRegistry::JitVariantVec RuntimeVariants;
-    if (VariantSchemas.empty())
-      return RuntimeVariants;
-
-    RuntimeVariants.reserve(KernelArgLocations.size());
-    const JitVariantMap &VariantSchema = VariantSchemas.front();
-
-    for (const auto &Location : KernelArgLocations) {
-      JitVariantMap RuntimeVariant;
-      for (auto [Slot, RC] : VariantSchema) {
-        RuntimeVariant[Slot] = readRuntimeConstantFromKernelArgs(
-            KernelArgs, Location.KernelArgIndex, Location.Offset,
-            Location.StorageType, RC.Type, RC.Pos, RC.Offset);
-      }
-      RuntimeVariants.push_back(std::move(RuntimeVariant));
-    }
-
-    return RuntimeVariants;
-  }
-
-  static JitVariantMap readRuntimeVariantFromStorage(
-      const void *StorageBasePtr,
-      ArrayRef<LambdaRegistry::JitVariantMap> VariantSchemas) {
-    JitVariantMap RuntimeVariant;
-    if (VariantSchemas.empty())
-      return RuntimeVariant;
-
-    const JitVariantMap &VariantSchema = VariantSchemas.front();
-    for (auto [Slot, RC] : VariantSchema) {
-      RuntimeVariant[Slot] = readRuntimeConstantFromStorage(
-          StorageBasePtr, RC.Type, RC.Pos, RC.Offset);
-    }
-
-    return RuntimeVariant;
-  }
-
   static void transformHostFunction(Module &M, Function &Lambda,
                                     const JitVariantMap &RuntimeVariant) {
     specializeCallOperator(M, Lambda, RuntimeVariant);

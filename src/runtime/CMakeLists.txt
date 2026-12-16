@@ -1,6 +1,5 @@
 set(SOURCES
   CompilerInterfaceHost.cpp
-  CompilerInterfaceRuntimeConstantInfo.cpp
   CompiledLibrary.cpp
   Error.cpp
   KernelMetadata.cpp

@@ -21,6 +21,7 @@
 #include "proteus/CompilerInterfaceTypes.h"
 #include "proteus/Error.h"
 #include "proteus/Init.h"
+#include "proteus/impl/AnnotationRecord.h"
 #include "proteus/impl/CompiledLibrary.h"
 #include "proteus/impl/Config.h"
 #include "proteus/impl/JitEngine.h"
@@ -46,11 +47,11 @@ public:
   ~JitEngineHost();
 
   void specializeIR(Module &M, StringRef FnName, StringRef Suffix,
-                    ArrayRef<RuntimeConstant> RCArray);
+                    ArrayRef<RuntimeConstant> RCArray,
+                    const DenseMap<int32_t, RuntimeConstant> &LambdaJitValues);
 
   void *compileAndLink(StringRef FnName, char *IR, int IRSize, void **Args,
-                       ArrayRef<RuntimeConstantInfo *> RCInfoArray,
-                       uint64_t *FunctorIDPtr);
+                       ArrayRef<AnnotationRecord> Records);
 
   std::unique_ptr<MemoryBuffer>
   compileOnly(Module &M, const CodeGenerationConfig &CGConfig);

@@ -26,6 +26,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AnnotationHandler.h"
+#include "AnnotationManifest.h"
 #include "Helpers.h"
 #include "KernelArgVisitor.h"
 #include "LambdaAnalysis.h"
@@ -109,55 +110,6 @@ static cl::opt<bool> ForceProteusAnnotateAll(
     "force-proteus-jit-annotate-all",
     cl::desc("Apply the 'jit' annotation on all GPU kernels"), cl::init(false));
 
-namespace helpers {
-#if defined(_WIN32)
-#include <tlhelp32.h>
-#include <windows.h>
-#else
-#include <sys/types.h>
-#include <unistd.h>
-#endif
-
-static uint32_t getParentProcessId() {
-#if defined(_WIN32)
-  DWORD pid = GetCurrentProcessId();
-  uint32_t ppid = 0;
-  HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (h == INVALID_HANDLE_VALUE)
-    return 0;
-  PROCESSENTRY32 pe;
-  pe.dwSize = sizeof(pe);
-  if (Process32First(h, &pe)) {
-    do {
-      if (pe.th32ProcessID == pid) {
-        ppid = pe.th32ParentProcessID;
-        break;
-      }
-    } while (Process32Next(h, &pe));
-  }
-  CloseHandle(h);
-  return ppid;
-#else
-  return getppid();
-#endif
-}
-} // namespace helpers
-
-struct LambdaManifestRecord {
-  uint64_t LambdaID;
-  uint32_t CallsiteIndex;
-  uint32_t KernelArgIndex;
-  int64_t Offset;
-  RuntimeConstantType StorageType;
-};
-
-struct LambdaSchemaRecord {
-  uint64_t LambdaID;
-  uint32_t Pos;
-  uint32_t Offset;
-  RuntimeConstantType Type;
-};
-
 class ProteusPassImpl {
 public:
   ProteusPassImpl(Module &M) : Types(M) {}
@@ -171,8 +123,15 @@ public:
     // We force annotate all kernels if the force annotations flag is set and
     // this is not HIP LTO compilation, since LTO constituent modules have
     // already been processed.
+    bool ForceAnnotateAll = !IsLTO && ForceProteusAnnotateAll;
+
+    DeviceManifest Manifest;
+    if (!isDeviceCompilation(M) &&
+        (!ForceAnnotateAll || hasDeviceLaunchKernelCalls(M)))
+      Manifest = DeviceManifest::readAndRemove(DeviceManifest::getFilename(M));
+
     AnnotHandler.parseAnnotations(JitFunctionInfoMap, StubToKernelMap,
-                                  (!IsLTO && ForceProteusAnnotateAll));
+                                  ForceAnnotateAll, Manifest);
 
     // ==================
     // Device compilation
@@ -183,13 +142,13 @@ public:
       DEBUG(Logger::logs("proteus-pass")
             << "=== Pre Original Device Module\n"
             << M << "=== End of Pre Original Device Module\n");
-      // HIP LTO runs the pass on a synthetic merged module (currently named
-      // "ld-temp.o") without a source file on disk.  Lambda manifests are
-      // translation-unit artifacts and were already emitted when the LTO
-      // input modules were compiled, so do not regenerate one from the LTO
-      // module or attempt to derive a filesystem identity for it.
-      if (!IsLTO)
-        emitLambdaDeviceCallsiteManifest(M);
+      // HIP LTO merges modules without a source file to identify the manifest.
+      // Each input translation unit has already emitted its own manifest.
+      if (!IsLTO) {
+        collectLambdaCallsites(M, Manifest);
+        if (!Manifest.empty())
+          Manifest.write(DeviceManifest::getFilename(M));
+      }
       emitJitModuleDevice(M, IsLTO);
       return true;
     }
@@ -207,7 +166,7 @@ public:
     instrumentRegisterVar(M);
 
     if (hasDeviceLaunchKernelCalls(M)) {
-      instrumentLambdaLaunchCallsites(M, StubToKernelMap);
+      bindDeviceLambdaRecords(M, StubToKernelMap, Manifest);
       emitJitLaunchKernelCall(M);
     }
 
@@ -257,8 +216,15 @@ private:
   ProteusTypes Types;
 
   MapVector<Function *, JitFunctionInfo> JitFunctionInfoMap;
+  std::optional<DenseMap<uint64_t, SmallVector<AnnotationRecord, 4>>>
+      HostLambdaRecords;
   SmallPtrSet<Function *, 16> ModuleDeviceKernels;
-  DenseMap<Value *, Function *> LambdaRegistrationHelpers;
+
+  const auto &getLambdaRecords(Module &M) {
+    if (!HostLambdaRecords)
+      HostLambdaRecords = readLambdaRecordsMetadata(M);
+    return *HostLambdaRecords;
+  }
 
   void runCleanupPassPipeline(Module &M) {
     PassBuilder PB;
@@ -335,212 +301,24 @@ private:
     });
   }
 
-  SmallString<64> getUniqueLambdaManifestFilename(Module &M) {
-    auto TmpPath = std::filesystem::temp_directory_path();
-
-    return {TmpPath.string(),
-            "/",
-            "proteus-lambda-manifest-",
-            std::to_string(helpers::getParentProcessId()),
-            "-",
-            getUniqueFileID(M),
-            ".json"};
+  static uint8_t toValueIndirect(RuntimeConstantType StorageType) {
+    switch (StorageType) {
+    case RuntimeConstantType::NONE:
+      return static_cast<uint8_t>(ValueIndirect::None);
+    case RuntimeConstantType::PTR:
+      return static_cast<uint8_t>(ValueIndirect::Ptr);
+    case RuntimeConstantType::INT64:
+      return static_cast<uint8_t>(ValueIndirect::Int64);
+    default:
+      reportFatalError("Unsupported lambda kernel storage type");
+    }
   }
 
-  static llvm::StringRef getGlobalString(const llvm::GlobalVariable &GV) {
-    if (!GV.hasInitializer())
-      return {};
-
-    const llvm::Constant *Init = GV.getInitializer();
-    if (auto *CDS = llvm::dyn_cast<llvm::ConstantDataSequential>(Init)) {
-      if (CDS->isCString())
-        return CDS->getAsCString();
-      if (CDS->isString())
-        return CDS->getAsString();
-    }
-
-    if (auto *CDA = llvm::dyn_cast<llvm::ConstantDataArray>(Init)) {
-      if (CDA->isCString())
-        return CDA->getAsCString();
-      if (CDA->isString())
-        return CDA->getAsString();
-    }
-
-    return {};
-  }
-
-  void createLambdaDeviceManifestFile(
-      Module &M,
-      const StringMap<SmallVector<LambdaManifestRecord, 4>> &KernelManifest) {
-    if (KernelManifest.empty())
-      return;
-
-    SmallString<64> UniqueFilename = getUniqueLambdaManifestFilename(M);
-
-    int FD = -1;
-    std::error_code EC = sys::fs::openFileForWrite(UniqueFilename, FD);
-    if (EC)
-      reportFatalError("Error creating lambda manifest file: " +
-                       UniqueFilename.str().str() + ", error: " + EC.message());
-    raw_fd_ostream OS(FD, /*shouldClose=*/true);
-    if (OS.has_error())
-      reportFatalError(
-          "Error opening lambda manifest file: " + UniqueFilename.str().str() +
-          ", error: " + OS.error().message());
-
-    json::Object ManifestInfo;
-    json::Array KernelArray;
-    for (const auto &KV : KernelManifest) {
-      json::Object KernelObject;
-      KernelObject["symbol"] = KV.getKey().str();
-
-      json::Array CallsiteArray;
-      for (const auto &Record : KV.getValue()) {
-        json::Object CallsiteObject;
-        CallsiteObject["lambda-id"] = static_cast<int64_t>(Record.LambdaID);
-        CallsiteObject["callsite-index"] =
-            static_cast<int64_t>(Record.CallsiteIndex);
-        CallsiteObject["kernel-arg"] =
-            static_cast<int64_t>(Record.KernelArgIndex);
-        CallsiteObject["offset"] = Record.Offset;
-        CallsiteObject["storage-type"] =
-            static_cast<int64_t>(Record.StorageType);
-        CallsiteArray.push_back(std::move(CallsiteObject));
-      }
-
-      KernelObject["lambda-callsites"] = std::move(CallsiteArray);
-      KernelArray.push_back(std::move(KernelObject));
-    }
-
-    ManifestInfo["manifest"] = std::move(KernelArray);
-    OS << formatv("{0:2}", json::Value(std::move(ManifestInfo)));
-    OS.close();
-  }
-
-  StringMap<SmallVector<LambdaManifestRecord, 4>>
-  parseLambdaManifestFile(Module &M) {
-    StringMap<SmallVector<LambdaManifestRecord, 4>> KernelManifest;
-    SmallString<64> UniqueFilename = getUniqueLambdaManifestFilename(M);
-    if (!sys::fs::exists(UniqueFilename))
-      return KernelManifest;
-
-    auto ErrorOrManifestBuf = MemoryBuffer::getFile(UniqueFilename);
-    if (!ErrorOrManifestBuf)
-      reportFatalError("Error reading lambda manifest file " +
-                       UniqueFilename.str().str());
-
-    std::unique_ptr<MemoryBuffer> ManifestBuf = std::move(*ErrorOrManifestBuf);
-    auto ExpectedJsonValue = json::parse(ManifestBuf->getBuffer());
-    if (auto E = ExpectedJsonValue.takeError())
-      reportFatalError("Failed to parse lambda manifest json: " +
-                       toString(std::move(E)));
-
-    json::Value ManifestValue = *ExpectedJsonValue;
-    json::Object *Manifest = ManifestValue.getAsObject();
-    if (!Manifest)
-      reportFatalError("Failed to parse lambda manifest object");
-
-    json::Array *KernelArray = Manifest->getArray("manifest");
-    if (!KernelArray)
-      reportFatalError("Failed to parse lambda manifest kernel array");
-
-    for (auto &Entry : *KernelArray) {
-      json::Object *KernelObject = Entry.getAsObject();
-      if (!KernelObject)
-        reportFatalError("Failed parsing lambda manifest kernel object");
-
-      auto OptionalKernelSym = KernelObject->getString("symbol");
-      if (!OptionalKernelSym)
-        reportFatalError("Failed parsing lambda manifest kernel symbol");
-
-      json::Array *CallsiteArray = KernelObject->getArray("lambda-callsites");
-      if (!CallsiteArray)
-        reportFatalError("Failed parsing lambda manifest callsite array");
-
-      auto &Records = KernelManifest[*OptionalKernelSym];
-      for (auto &CallsiteEntry : *CallsiteArray) {
-        json::Object *CallsiteObject = CallsiteEntry.getAsObject();
-        if (!CallsiteObject)
-          reportFatalError("Failed parsing lambda manifest callsite object");
-
-        auto LambdaID = CallsiteObject->getInteger("lambda-id");
-        auto CallsiteIndex = CallsiteObject->getInteger("callsite-index");
-        auto KernelArgIndex = CallsiteObject->getInteger("kernel-arg");
-        auto Offset = CallsiteObject->getInteger("offset");
-        auto StorageType = CallsiteObject->getInteger("storage-type");
-        if (!LambdaID || !CallsiteIndex || !KernelArgIndex || !Offset ||
-            !StorageType)
-          reportFatalError("Failed parsing lambda manifest callsite payload");
-
-        Records.push_back(LambdaManifestRecord{
-            static_cast<uint64_t>(*LambdaID),
-            static_cast<uint32_t>(*CallsiteIndex),
-            static_cast<uint32_t>(*KernelArgIndex),
-            static_cast<int64_t>(*Offset),
-            static_cast<RuntimeConstantType>(*StorageType)});
-      }
-    }
-
-    std::remove(UniqueFilename.c_str());
-    return KernelManifest;
-  }
-
-  DenseMap<uint64_t, SmallVector<LambdaSchemaRecord, 4>>
-  parseLambdaSchemaMetadata(Module &M) {
-    DenseMap<uint64_t, SmallVector<LambdaSchemaRecord, 4>> SchemaMap;
-    auto *SchemaMD = M.getNamedMetadata(LambdaSchemaMetadataName);
-    if (!SchemaMD)
-      return SchemaMap;
-
-    for (MDNode *Node : SchemaMD->operands()) {
-      if (!Node || Node->getNumOperands() < 4)
-        reportFatalError("Malformed lambda schema metadata");
-
-      auto *LambdaCAM = dyn_cast<ConstantAsMetadata>(Node->getOperand(0));
-      auto *PosCAM = dyn_cast<ConstantAsMetadata>(Node->getOperand(1));
-      auto *OffsetCAM = dyn_cast<ConstantAsMetadata>(Node->getOperand(2));
-      auto *TypeCAM = dyn_cast<ConstantAsMetadata>(Node->getOperand(3));
-      auto *LambdaCI =
-          LambdaCAM ? dyn_cast<ConstantInt>(LambdaCAM->getValue()) : nullptr;
-      auto *PosCI =
-          PosCAM ? dyn_cast<ConstantInt>(PosCAM->getValue()) : nullptr;
-      auto *OffsetCI =
-          OffsetCAM ? dyn_cast<ConstantInt>(OffsetCAM->getValue()) : nullptr;
-      auto *TypeCI =
-          TypeCAM ? dyn_cast<ConstantInt>(TypeCAM->getValue()) : nullptr;
-      if (!LambdaCI || !PosCI || !OffsetCI || !TypeCI)
-        reportFatalError("Malformed lambda schema metadata payload");
-
-      SchemaMap[LambdaCI->getZExtValue()].push_back(LambdaSchemaRecord{
-          LambdaCI->getZExtValue(),
-          static_cast<uint32_t>(PosCI->getZExtValue()),
-          static_cast<uint32_t>(OffsetCI->getZExtValue()),
-          static_cast<RuntimeConstantType>(TypeCI->getSExtValue())});
-    }
-
-    for (auto &KV : SchemaMap) {
-      llvm::sort(KV.second,
-                 [](const LambdaSchemaRecord &L, const LambdaSchemaRecord &R) {
-                   return L.Pos < R.Pos;
-                 });
-    }
-    return SchemaMap;
-  }
-
-  FunctionCallee getJitRegisterLambdaCallsiteLocationFn(Module &M) {
-    FunctionType *FnTy =
-        FunctionType::get(Types.VoidTy,
-                          {Types.PtrTy, Types.Int64Ty, Types.Int32Ty,
-                           Types.Int32Ty, Types.Int64Ty, Types.Int32Ty},
-                          /*isVarArg=*/false);
-    return M.getOrInsertFunction("__proteus_register_lambda_callsite_location",
-                                 FnTy);
-  }
-
-  void emitLambdaDeviceCallsiteManifest(Module &M) {
-    StringMap<SmallVector<LambdaManifestRecord, 4>> KernelManifest;
+  void collectLambdaCallsites(Module &M, DeviceManifest &Manifest) {
     auto MarkKernel = [&](Function *Kernel) {
-      KernelManifest[Kernel->getName()];
+      auto &Entry = Manifest.Kernels[Kernel->getName().str()];
+      if (!Entry.LambdaCallsites)
+        Entry.LambdaCallsites.emplace();
       // HIP RDC finds kernel modules through this metadata at device LTO.
       if (!Kernel->hasMetadata("proteus.jit")) {
         MDString *Tag = MDString::get(M.getContext(), "proteus.jit");
@@ -596,15 +374,17 @@ private:
         uint32_t CallsiteIndex = NextCallsiteIndex++;
         setLambdaCallsiteMetadata(*CB, FunctorId, CallsiteIndex);
         MarkKernel(It->second.KernelFunction);
-        auto &Records = KernelManifest[It->second.KernelFunction->getName()];
-        Records.push_back(LambdaManifestRecord{
-            FunctorId, CallsiteIndex, It->second.KernelArgIndex,
-            It->second.Offset,
-            It->second.ChangedRCLayout.value_or(RuntimeConstantType::NONE)});
+        ValueLoc Closure;
+        std::memset(&Closure, 0, sizeof(Closure));
+        Closure.ArgIndex = static_cast<uint16_t>(It->second.KernelArgIndex);
+        Closure.Indirect = toValueIndirect(
+            It->second.ChangedRCLayout.value_or(RuntimeConstantType::NONE));
+        Closure.ClosureOffset = It->second.Offset;
+        Manifest.Kernels[It->second.KernelFunction->getName().str()]
+            .LambdaCallsites->push_back(
+                LambdaCallsite{FunctorId, CallsiteIndex, Closure});
       }
     }
-
-    createLambdaDeviceManifestFile(M, KernelManifest);
   }
 
   CallBase *getStubLaunchCB(Module &M, Function *Stub) {
@@ -653,121 +433,25 @@ private:
     return LayoutType;
   }
 
-  FunctionCallee getBeginDeviceLambdaLaunchFn(Module &M) {
-    auto *FnTy = FunctionType::get(Types.VoidTy, {}, /*isVarArg=*/false);
-    return M.getOrInsertFunction("__proteus_begin_device_lambda_launch", FnTy);
-  }
-
-  FunctionCallee getPushDeviceLambdaCallsiteConstantFn(Module &M) {
-    auto *FnTy = FunctionType::get(Types.VoidTy,
-                                   {Types.Int64Ty, Types.Int32Ty, Types.Int32Ty,
-                                    Types.Int32Ty, Types.Int32Ty, Types.PtrTy},
-                                   /*isVarArg=*/false);
-    return M.getOrInsertFunction(
-        "__proteus_push_device_lambda_callsite_constant", FnTy);
-  }
-
-  FunctionCallee getRegisterLambdaRegisterFunc(Module &M) {
-    auto *FnTy = FunctionType::get(Types.VoidTy, {Types.PtrTy, Types.PtrTy},
-                                   /*isVarArg=*/false);
-    return M.getOrInsertFunction(
-        "__proteus_populate_lambda_registration_function", FnTy);
-  }
-
-  FunctionCallee getFinalizeDeviceLambdaLaunchFn(Module &M) {
-    auto *FnTy = FunctionType::get(Types.VoidTy, {}, /*isVarArg=*/false);
-    return M.getOrInsertFunction("__proteus_finalize_device_lambda_launch",
-                                 FnTy);
-  }
-
-  Value *materializeDeviceLambdaValuePtr(IRBuilder<> &Builder,
-                                         Value *KernelArgs,
-                                         const LambdaManifestRecord &Manifest,
-                                         const LambdaSchemaRecord &Schema) {
-    Value *KernelArgsCast = Builder.CreateBitCast(KernelArgs, Types.PtrTy);
-    Value *ArgSlotPtr = Builder.CreateInBoundsGEP(
-        Types.PtrTy, KernelArgsCast,
-        {Builder.getInt32(static_cast<int32_t>(Manifest.KernelArgIndex))});
-    Value *ArgStoragePtr = Builder.CreateLoad(Types.PtrTy, ArgSlotPtr);
-    Value *ArgStorageI8 = Builder.CreateBitCast(ArgStoragePtr, Types.PtrTy);
-
-    Value *StorageBase = nullptr;
-    if (Manifest.StorageType == RuntimeConstantType::NONE) {
-      StorageBase =
-          Builder.CreateInBoundsGEP(Builder.getInt8Ty(), ArgStorageI8,
-                                    {Builder.getInt64(Manifest.Offset)});
-    } else {
-      Value *IndirectStoragePtr =
-          Builder.CreateInBoundsGEP(Builder.getInt8Ty(), ArgStorageI8,
-                                    {Builder.getInt64(Manifest.Offset)});
-      if (Manifest.StorageType == RuntimeConstantType::PTR) {
-        Value *LoadedPtr = Builder.CreateLoad(Types.PtrTy, IndirectStoragePtr);
-        StorageBase = Builder.CreateBitCast(LoadedPtr, Types.PtrTy);
-      } else if (Manifest.StorageType == RuntimeConstantType::INT64) {
-        Value *LoadedBits =
-            Builder.CreateLoad(Types.Int64Ty, IndirectStoragePtr);
-        Value *LoadedPtr = Builder.CreateIntToPtr(LoadedBits, Types.PtrTy);
-        StorageBase = Builder.CreateBitCast(LoadedPtr, Types.PtrTy);
-      } else {
-        reportFatalError("Unsupported lambda kernel storage type");
-      }
-    }
-
-    return Builder.CreateInBoundsGEP(Builder.getInt8Ty(), StorageBase,
-                                     {Builder.getInt64(Schema.Offset)});
-  }
-
-  /// clang-format off
-  /// instrumentLambdaLaunchCallsites creates function calls that ultimately
-  /// populate the runtime LambdaRegistry using information from the lambda
-  /// manifests.  However, it does so indirectly in the following way: (1) Look
-  /// at every host stub in the StubToKernelMap.  If the stub's (key in map)
-  /// kernel (value in map)
-  ///     contains lambda calls (as indicated by the lambda manifests) identify
-  ///     the kernel launch site within the IR of the stub
-  /// (2) Begin building IR for a registration function for that GPU kernel.
-  /// This registration function dynamically
-  ///     loads runtime constants from the kernel blob (the void** args passed
-  ///     to the launch function). (a) Inject the
-  ///     __proteus_begin_device_lambda_launch function call, which tells the
-  ///     registry to start
-  ///         receiving constants given a kernel
-  ///     (b) For each manifest record, inject a call to
-  ///     __proteus_push_device_lambda_callsite_constant
-  ///         which uses the pointer offset (deduced from analyzeLambdaUses) and
-  ///         the runtime constant type (deduced in LambdaAnalysis) to memcpy
-  ///         the runtime constant off the kernel blob.  The value pointer
-  ///         (indexed from the void** kernel arg pointer) is deduced by
-  ///         materializeDeviceLambdaValuePtr.
-  ///     (c) Inject __proteus_finalize_device_lambda_launch to finalize
-  /// (3) Populate LambdaRegistrationHelpers with a pointer to the new
-  /// registration function. The LambdaRegistry holds
-  ///     this pointer to the registration function, keyed on the kernel
-  ///     address, and calls it during the runtime before lambda specialization
-  ///     occurs.
-  /// The late propagation of the LambdaRegistry (we populate the registration
-  /// functions first, then call them at runtime) occurs because portability
-  /// layers like RAJA/Kokkos don't directly use call host stub to launch a
-  /// kernel, and instead invoke hipLaunchKernel/cudaLaunchKernel on a
-  /// potentially opaque kernel ptr.  The approach outlined above uses the
-  /// address of the kernel ptr as the source of truth about runtime constants,
-  /// instead of relying on LLVM IR to call the host kernel stub.
-  /// clang-format on
-  void instrumentLambdaLaunchCallsites(
-      Module &M, const DenseMap<Value *, GlobalVariable *> &StubToKernelMap) {
-    auto KernelManifest = parseLambdaManifestFile(M);
-    if (KernelManifest.empty())
+  // RAJA and Kokkos can launch kernels through opaque pointers, so capture
+  // records must be associated with the registered kernel.
+  void bindDeviceLambdaRecords(
+      Module &M, const DenseMap<Value *, GlobalVariable *> &StubToKernelMap,
+      const DeviceManifest &Manifest) {
+    if (Manifest.empty())
       return;
-    auto LambdaSchema = parseLambdaSchemaMetadata(M);
+    const auto &LambdaRecords = getLambdaRecords(M);
     for (auto It = StubToKernelMap.begin(); It != StubToKernelMap.end(); ++It) {
       auto [Stub, KernelGV] = *It;
       StringRef KernelSym = getGlobalString(*KernelGV);
       if (KernelSym.empty())
         continue;
 
-      auto ManifestIt = KernelManifest.find(KernelSym);
-      if (ManifestIt == KernelManifest.end())
+      auto ManifestIt = Manifest.Kernels.find(KernelSym.str());
+      if (ManifestIt == Manifest.Kernels.end() ||
+          !ManifestIt->second.LambdaCallsites)
         continue;
+      const auto &Callsites = *ManifestIt->second.LambdaCallsites;
 
       Function *StubFn = dyn_cast<Function>(Stub);
       if (!StubFn)
@@ -777,49 +461,34 @@ private:
       // annotations, and enable unannotated kernels with registered lambdas.
       JitFunctionInfoMap.insert({StubFn, JitFunctionInfo{{}, ""}});
 
-      if (ManifestIt->getValue().empty() || LambdaSchema.empty())
+      if (Callsites.empty() || LambdaRecords.empty())
         continue;
-      auto *LaunchCB = getStubLaunchCB(M, StubFn);
 
-      auto *RegFuncTy = FunctionType::get(Types.VoidTy, {Types.PtrTy}, false);
-      // Create a new function that will be called with the kernel args at
-      // runtime to populate the LambdaRegistry
-      Function *RegFunc = Function::Create(
-          RegFuncTy, GlobalValue::InternalLinkage,
-          "registerKernel" + demangle(KernelSym) + "LambdaConstants", M);
-      RegFunc->arg_begin()->setName("kernel_args");
-
-      BasicBlock *Entry = BasicBlock::Create(M.getContext(), "entry", RegFunc);
-      IRBuilder<> Builder(Entry);
-      Value *KernelArgs = RegFunc->getArg(0);
-      Builder.CreateCall(getBeginDeviceLambdaLaunchFn(M), {});
-      RuntimeConstantType KernelArgsStorageType = getKernelArgLayout(M, StubFn);
-
-      for (const auto &Record : ManifestIt->getValue()) {
-        auto SchemaIt = LambdaSchema.find(Record.LambdaID);
-        if (SchemaIt == LambdaSchema.end())
+      uint8_t Indirect = toValueIndirect(getKernelArgLayout(M, StubFn));
+      auto &Records = JitFunctionInfoMap[StubFn].Records;
+      for (const LambdaCallsite &Callsite : Callsites) {
+        auto RecordsIt = LambdaRecords.find(Callsite.LambdaID);
+        if (RecordsIt == LambdaRecords.end())
           continue;
 
-        LambdaManifestRecord EffectiveRecord = Record;
-        EffectiveRecord.StorageType = KernelArgsStorageType;
-        for (const auto &Schema : SchemaIt->second) {
-          // Use the results of the analyzeLambdaUses to deduce the location of
-          // the closure ptr within the void** kernel args
-          Value *ClosurePtr = materializeDeviceLambdaValuePtr(
-              Builder, KernelArgs, EffectiveRecord, Schema);
-          Builder.CreateCall(
-              getPushDeviceLambdaCallsiteConstantFn(M),
-              {Builder.getInt64(Record.LambdaID),
-               Builder.getInt32(Record.CallsiteIndex),
-               Builder.getInt32(static_cast<int32_t>(Schema.Type)),
-               Builder.getInt32(Schema.Pos), Builder.getInt32(Schema.Offset),
-               ClosurePtr});
+        ValueLoc Closure = Callsite.Closure;
+        Closure.Indirect = Indirect;
+        for (const AnnotationRecord &R : RecordsIt->second) {
+          if (R.getType() == RuntimeConstantType::LONG_DOUBLE) {
+            M.getContext().emitError(
+                "proteus::jit_variable: a long double capture of a device "
+                "lambda (functor id " +
+                std::to_string(Callsite.LambdaID) + ", called in kernel " +
+                demangle(KernelSym.str()) +
+                ") is not supported; remove proteus::jit_variable from that "
+                "capture");
+            continue;
+          }
+          Records.push_back(
+              bindLambdaRecord(R, Callsite.CallsiteIndex, Closure));
         }
       }
-      Builder.CreateCall(getFinalizeDeviceLambdaLaunchFn(M), {});
-      Builder.CreateRetVoid();
-
-      LambdaRegistrationHelpers[LaunchCB->getArgOperand(0)] = RegFunc;
+      sortRecords(Records);
     }
   }
 
@@ -1216,9 +885,9 @@ private:
                                   Function &JitF) {
     LLVMContext &Ctx = JitMod.getContext();
     SmallVector<Metadata *> ConstArgNos;
-    for (auto &RCI : JFI.ConstantArgs) {
-      Metadata *Meta = ConstantAsMetadata::get(
-          ConstantInt::get(Types.Int32Ty, RCI.ArgInfo.Pos));
+    for (auto &R : JFI.Records) {
+      Metadata *Meta =
+          ConstantAsMetadata::get(ConstantInt::get(Types.Int32Ty, R.Slot));
       ConstArgNos.push_back(Meta);
     }
     MDNode *Node = MDNode::get(Ctx, ConstArgNos);
@@ -1227,182 +896,38 @@ private:
 
   FunctionCallee getJitEntryFn(Module &M) {
     // The prototype is
-    // __proteus_entry(char *FnName,
-    //                 char *IR,
-    //                 int IRSize,
-    //                 void **Args,
-    //                 RuntimeConstantInfo **RCInfoArrayPtr,
-    //                 int32_t NumRCs,
-    //                 uint64_t *FunctorIdOpt)
 
-    FunctionType *JitEntryFnTy =
-        FunctionType::get(Types.PtrTy,
-                          {Types.PtrTy, Types.PtrTy, Types.Int32Ty, Types.PtrTy,
-                           Types.PtrTy, Types.Int32Ty, Types.PtrTy},
-                          /* isVarArg=*/false);
+    FunctionType *JitEntryFnTy = FunctionType::get(
+        Types.PtrTy,
+        {Types.PtrTy, Types.PtrTy, Types.Int32Ty, Types.PtrTy, Types.PtrTy},
+        /* isVarArg=*/false);
     FunctionCallee JitEntryFn =
-        M.getOrInsertFunction("__proteus_entry", JitEntryFnTy);
+        M.getOrInsertFunction("__proteus_jit_entry", JitEntryFnTy);
 
     return JitEntryFn;
   }
 
-  FunctionCallee getProteusCreateRuntimeConstantInfoScalarFn(Module &M) {
-    // RuntimeConstantInfo *__proteus_create_runtime_constant_info(
-    //             RuntimeConstantType Type (int32_t),
-    //             int32_t Pos)
-    return M.getOrInsertFunction(
-        "__proteus_create_runtime_constant_info_scalar", Types.PtrTy,
-        Types.Int32Ty, Types.Int32Ty);
-  }
+  GlobalVariable *emitAnnotationTable(Module &M, StringRef Name,
+                                      ArrayRef<AnnotationRecord> Records) {
+    AnnotationTableHeader Header;
+    std::memset(&Header, 0, sizeof(Header));
+    Header.Version = AnnotationTableVersion;
+    Header.RecordSize = sizeof(AnnotationRecord);
+    Header.NumRecords = Records.size();
 
-  FunctionCallee
-  getProteusCreateRuntimeConstantInfoArrayConstSizeFn(Module &M) {
-    // RuntimeConstantInfo *__proteus_create_runtime_constant_info(
-    //             RuntimeConstantType Type (int32_t),
-    //             int32_t Pos,
-    //             int32_t NumElts,
-    //             RuntimeConstantType EltType (int32_t))
-    return M.getOrInsertFunction(
-        "__proteus_create_runtime_constant_info_array_const_size", Types.PtrTy,
-        Types.Int32Ty, Types.Int32Ty, Types.Int32Ty, Types.Int32Ty);
-  }
+    SmallVector<uint8_t, 256> Bytes(sizeof(Header) +
+                                    Records.size() * sizeof(AnnotationRecord));
+    std::memcpy(Bytes.data(), &Header, sizeof(Header));
+    if (!Records.empty())
+      std::memcpy(Bytes.data() + sizeof(Header), Records.data(),
+                  Records.size() * sizeof(AnnotationRecord));
 
-  FunctionCallee
-  getProteusCreateRuntimeConstantInfoArrayRunConstSizeFn(Module &M) {
-    // RuntimeConstantInfo *__proteus_create_runtime_constant_info(
-    //             RuntimeConstantType Type (int32_t),
-    //             int32_t Pos,
-    //             RuntimeConstantType EltType (int32_t),
-    //             RuntimeConstantType NumEltsType (int32_t),
-    //             int32_t NumEltsPos)
-    return M.getOrInsertFunction(
-        "__proteus_create_runtime_constant_info_array_runconst_size",
-        Types.PtrTy, Types.Int32Ty, Types.Int32Ty, Types.Int32Ty, Types.Int32Ty,
-        Types.Int32Ty);
-  }
-
-  FunctionCallee getProteusCreateRuntimeConstantInfoObjectFn(Module &M) {
-    // RuntimeConstantInfo *__proteus_create_runtime_constant_info_object(
-    //             RuntimeConstantType Type (int32_t),
-    //             int32_t Pos,
-    //             int32_t Size,
-    //             bool PassByValue)
-    return M.getOrInsertFunction(
-        "__proteus_create_runtime_constant_info_object", Types.PtrTy,
-        Types.Int32Ty, Types.Int32Ty, Types.Int32Ty, Types.Int1Ty);
-  }
-
-  void emitRuntimeConstantInfoScalar(
-      Module &M, const RuntimeConstantInfo &RCInfo, IRBuilderBase &Builder,
-      ArrayType *RuntimeConstantInfoPtrArrayTy,
-      GlobalVariable *RuntimeConstantInfoPtrArray, size_t Idx) {
-    FunctionCallee CreateFn = getProteusCreateRuntimeConstantInfoScalarFn(M);
-    Constant *TypeIdC = ConstantInt::get(Types.Int32Ty, RCInfo.ArgInfo.Type);
-    Constant *ArgNoC = ConstantInt::get(Types.Int32Ty, RCInfo.ArgInfo.Pos);
-    Value *RCInfoPtr = Builder.CreateCall(CreateFn, {TypeIdC, ArgNoC});
-    Value *GEP = Builder.CreateGEP(RuntimeConstantInfoPtrArrayTy,
-                                   RuntimeConstantInfoPtrArray,
-                                   {ConstantInt::get(Types.Int32Ty, 0),
-                                    ConstantInt::get(Types.Int32Ty, Idx)});
-    Builder.CreateStore(RCInfoPtr, GEP);
-  }
-
-  void emitRuntimeConstantInfoArrayConstSize(
-      Module &M, const RuntimeConstantInfo &RCInfo, IRBuilderBase &Builder,
-      ArrayType *RuntimeConstantInfoPtrArrayTy,
-      GlobalVariable *RuntimeConstantInfoPtrArray, size_t Idx) {
-    if (!RCInfo.OptArrInfo)
-      reportFatalError("Expected existing array info");
-
-    FunctionCallee CreateFn =
-        getProteusCreateRuntimeConstantInfoArrayConstSizeFn(M);
-    Constant *TypeIdC = ConstantInt::get(Types.Int32Ty, RCInfo.ArgInfo.Type);
-    Constant *ArgNoC = ConstantInt::get(Types.Int32Ty, RCInfo.ArgInfo.Pos);
-    Constant *NumEltsC =
-        ConstantInt::get(Types.Int32Ty, RCInfo.OptArrInfo->NumElts);
-    Constant *EltTypeC =
-        ConstantInt::get(Types.Int32Ty, RCInfo.OptArrInfo->EltType);
-    Value *RCInfoPtr = Builder.CreateCall(CreateFn, {
-                                                        TypeIdC,
-                                                        ArgNoC,
-                                                        NumEltsC,
-                                                        EltTypeC,
-                                                    });
-    Value *GEP = Builder.CreateGEP(RuntimeConstantInfoPtrArrayTy,
-                                   RuntimeConstantInfoPtrArray,
-                                   {ConstantInt::get(Types.Int32Ty, 0),
-                                    ConstantInt::get(Types.Int32Ty, Idx)});
-    Builder.CreateStore(RCInfoPtr, GEP);
-  }
-
-  void emitRuntimeConstantInfoArrayRunConstSize(
-      Module &M, const RuntimeConstantInfo &RCInfo, IRBuilderBase &Builder,
-      ArrayType *RuntimeConstantInfoPtrArrayTy,
-      GlobalVariable *RuntimeConstantInfoPtrArray, size_t Idx) {
-    if (!RCInfo.OptArrInfo)
-      reportFatalError("Expected array info");
-
-    FunctionCallee CreateFn =
-        getProteusCreateRuntimeConstantInfoArrayRunConstSizeFn(M);
-    Constant *TypeIdC = ConstantInt::get(Types.Int32Ty, RCInfo.ArgInfo.Type);
-    Constant *ArgNoC = ConstantInt::get(Types.Int32Ty, RCInfo.ArgInfo.Pos);
-    Constant *EltTypeC =
-        ConstantInt::get(Types.Int32Ty, RCInfo.OptArrInfo->EltType);
-    Constant *NumEltsTypeC = ConstantInt::get(
-        Types.Int32Ty, RCInfo.OptArrInfo->OptNumEltsRCInfo->Type);
-    Constant *NumEltsPosC = ConstantInt::get(
-        Types.Int32Ty, RCInfo.OptArrInfo->OptNumEltsRCInfo->Pos);
-    Value *RCInfoPtr = Builder.CreateCall(
-        CreateFn, {TypeIdC, ArgNoC, EltTypeC, NumEltsTypeC, NumEltsPosC});
-    Value *GEP = Builder.CreateGEP(RuntimeConstantInfoPtrArrayTy,
-                                   RuntimeConstantInfoPtrArray,
-                                   {ConstantInt::get(Types.Int32Ty, 0),
-                                    ConstantInt::get(Types.Int32Ty, Idx)});
-    Builder.CreateStore(RCInfoPtr, GEP);
-  }
-
-  void emitRuntimeConstantInfoArray(Module &M,
-                                    const RuntimeConstantInfo &RCInfo,
-                                    IRBuilderBase &Builder,
-                                    ArrayType *RuntimeConstantInfoPtrArrayTy,
-                                    GlobalVariable *RuntimeConstantInfoPtrArray,
-                                    size_t Idx) {
-    if (!RCInfo.OptArrInfo)
-      reportFatalError("Expected array info");
-
-    if (RCInfo.OptArrInfo->OptNumEltsRCInfo) {
-      emitRuntimeConstantInfoArrayRunConstSize(
-          M, RCInfo, Builder, RuntimeConstantInfoPtrArrayTy,
-          RuntimeConstantInfoPtrArray, Idx);
-    } else {
-      emitRuntimeConstantInfoArrayConstSize(M, RCInfo, Builder,
-                                            RuntimeConstantInfoPtrArrayTy,
-                                            RuntimeConstantInfoPtrArray, Idx);
-    }
-  }
-
-  void emitRuntimeConstantInfoObject(
-      Module &M, const RuntimeConstantInfo &RCInfo, IRBuilderBase &Builder,
-      ArrayType *RuntimeConstantInfoPtrArrayTy,
-      GlobalVariable *RuntimeConstantInfoPtrArray, size_t Idx) {
-    if (!RCInfo.OptObjInfo)
-      reportFatalError("Expected object info");
-
-    FunctionCallee CreateFn = getProteusCreateRuntimeConstantInfoObjectFn(M);
-
-    Constant *TypeIdC = ConstantInt::get(Types.Int32Ty, RCInfo.ArgInfo.Type);
-    Constant *ArgNoC = ConstantInt::get(Types.Int32Ty, RCInfo.ArgInfo.Pos);
-    Constant *SizeC = ConstantInt::get(Types.Int32Ty, RCInfo.OptObjInfo->Size);
-    Constant *PassByValueC =
-        ConstantInt::get(Types.Int1Ty, RCInfo.OptObjInfo->PassByValue);
-
-    Value *RCInfoPtr =
-        Builder.CreateCall(CreateFn, {TypeIdC, ArgNoC, SizeC, PassByValueC});
-    Value *GEP = Builder.CreateGEP(RuntimeConstantInfoPtrArrayTy,
-                                   RuntimeConstantInfoPtrArray,
-                                   {ConstantInt::get(Types.Int32Ty, 0),
-                                    ConstantInt::get(Types.Int32Ty, Idx)});
-    Builder.CreateStore(RCInfoPtr, GEP);
+    Constant *Init = ConstantDataArray::get(M.getContext(), ArrayRef(Bytes));
+    auto *GV = new GlobalVariable(M, Init->getType(), /*isConstant=*/true,
+                                  GlobalValue::PrivateLinkage, Init,
+                                  ".proteus.annotations." + Name);
+    GV->setAlignment(Align(alignof(AnnotationRecord)));
+    return GV;
   }
 
   void emitJitEntryCall(Module &M,
@@ -1422,7 +947,26 @@ private:
     }
 
     JitFunctionInfo &JFI = JITInfo.second;
-    size_t NumRuntimeConstants = JFI.ConstantArgs.size();
+
+    SmallVector<AnnotationRecord, 8> Records{JFI.Records.begin(),
+                                             JFI.Records.end()};
+    if (LambdaId) {
+      const auto &LambdaRecords = getLambdaRecords(M);
+      auto It = LambdaRecords.find(LambdaId->getZExtValue());
+      if (It != LambdaRecords.end()) {
+        Argument *Closure = getLambdaThisArg(*JITFn);
+        if (!Closure) {
+          M.getContext().emitError("Missing closure argument for " +
+                                   JITFn->getName());
+          return;
+        }
+        ValueLoc Location = makeArgLoc(Closure->getArgNo());
+        Location.Indirect = static_cast<uint8_t>(ValueIndirect::Ptr);
+        for (const AnnotationRecord &R : It->second)
+          Records.push_back(bindLambdaRecord(R, 0, Location));
+        sortRecords(Records);
+      }
+    }
 
     FunctionCallee JitEntryFn = getJitEntryFn(M);
 
@@ -1443,73 +987,11 @@ private:
     // address of the specialized jit version and execute it.
     auto &Ctx = M.getContext();
     IRBuilder<> Builder(BasicBlock::Create(Ctx, "entry", StubFn));
-    BasicBlock *InitBlock =
-        BasicBlock::Create(Ctx, "init_rtconst_info", StubFn);
-    BasicBlock *ContinueBlock = BasicBlock::Create(Ctx, "continue", StubFn);
-
-    // Create a static flag to track if we've initialized the constants
-    GlobalVariable *RCInfoInitialized = new GlobalVariable(
-        M, Types.Int1Ty, false, GlobalValue::InternalLinkage,
-        ConstantInt::getFalse(Ctx), ".proteus.rtconst.info.inited." + FnName);
-
-    // Create a static global array to store the runtime constant pointers.
-    ArrayType *RuntimeConstantInfoPtrArrayTy =
-        ArrayType::get(Types.PtrTy, JFI.ConstantArgs.size());
-    GlobalVariable *RuntimeConstantInfoPtrArray = new GlobalVariable(
-        M, RuntimeConstantInfoPtrArrayTy, false, GlobalValue::InternalLinkage,
-        ConstantAggregateZero::get(RuntimeConstantInfoPtrArrayTy),
-        ".proteus.rtconst.array." + FnName);
-
-    Builder.CreateCondBr(Builder.CreateLoad(Types.Int1Ty, RCInfoInitialized),
-                         ContinueBlock, InitBlock);
-
-    // Initialize rt constants block.
-    Builder.SetInsertPoint(InitBlock);
-
-    for (size_t I = 0; I < NumRuntimeConstants; ++I) {
-      auto &RCInfo = JFI.ConstantArgs[I];
-
-      if (RCInfo.ArgInfo.Type == RuntimeConstantType::ARRAY) {
-        emitRuntimeConstantInfoArray(M, RCInfo, Builder,
-                                     RuntimeConstantInfoPtrArrayTy,
-                                     RuntimeConstantInfoPtrArray, I);
-      } else if ((RCInfo.ArgInfo.Type == RuntimeConstantType::STATIC_ARRAY) ||
-                 (RCInfo.ArgInfo.Type == RuntimeConstantType::VECTOR)) {
-        emitRuntimeConstantInfoArrayConstSize(M, RCInfo, Builder,
-                                              RuntimeConstantInfoPtrArrayTy,
-                                              RuntimeConstantInfoPtrArray, I);
-      } else if (RCInfo.ArgInfo.Type == RuntimeConstantType::OBJECT) {
-        emitRuntimeConstantInfoObject(M, RCInfo, Builder,
-                                      RuntimeConstantInfoPtrArrayTy,
-                                      RuntimeConstantInfoPtrArray, I);
-      } else if (isScalarRuntimeConstantType(RCInfo.ArgInfo.Type)) {
-        emitRuntimeConstantInfoScalar(M, RCInfo, Builder,
-                                      RuntimeConstantInfoPtrArrayTy,
-                                      RuntimeConstantInfoPtrArray, I);
-      } else {
-        reportFatalError("Unsupported runtime constant type " +
-                         toString(RCInfo.ArgInfo.Type));
-      }
-    }
-    // Mark runtime constants info as initialized.
-    Builder.CreateStore(ConstantInt::getTrue(Ctx), RCInfoInitialized);
-    // Branch to continue block.
-    Builder.CreateBr(ContinueBlock);
-
-    Builder.SetInsertPoint(ContinueBlock);
+    GlobalVariable *AnnotationTable = emitAnnotationTable(M, FnName, Records);
 
     // Create globals for the function name, the IR string.
     auto *FnNameGlobal = Builder.CreateGlobalString(StubFn->getName());
     auto *StrIRGlobal = Builder.CreateGlobalString(JFI.ModuleIR);
-    Value *FunctorIdOpt =
-        ConstantPointerNull::get(cast<PointerType>(Types.PtrTy));
-    if (LambdaId) {
-      auto *FunctorIdGlobal = new GlobalVariable(
-          M, Types.Int64Ty, /*isConstant=*/true, GlobalValue::InternalLinkage,
-          ConstantInt::get(Types.Int64Ty, LambdaId->getZExtValue()),
-          ".proteus.registered_lambda." + FnName);
-      FunctorIdOpt = FunctorIdGlobal;
-    }
 
     ArrayType *ArgPtrsTy = ArrayType::get(Types.PtrTy, StubFn->arg_size());
     Value *ArgPtrs = nullptr;
@@ -1544,11 +1026,10 @@ private:
       ArgPtrs = Constant::getNullValue(Types.PtrTy);
     }
 
-    auto *JitFnPtr = Builder.CreateCall(
-        JitEntryFn,
-        {FnNameGlobal, StrIRGlobal, Builder.getInt32(JFI.ModuleIR.size()),
-         ArgPtrs, RuntimeConstantInfoPtrArray,
-         Builder.getInt32(NumRuntimeConstants), FunctorIdOpt});
+    auto *JitFnPtr =
+        Builder.CreateCall(JitEntryFn, {FnNameGlobal, StrIRGlobal,
+                                        Builder.getInt32(JFI.ModuleIR.size()),
+                                        ArgPtrs, AnnotationTable});
     SmallVector<Value *, 8> Args;
     for (auto &Arg : StubFn->args())
       Args.push_back(&Arg);
@@ -1877,25 +1358,17 @@ private:
       }
   }
 
-  FunctionCallee getJitRegisterFunctionFn(Module &M) {
+  FunctionCallee getJitRegisterKernelFn(Module &M) {
     // The prototype is
-    // __proteus_register_function(void *Handle,
-    //                             void *Kernel,
-    //                             char const *KernelName,
-    //                             RuntimeConstantInfo **RCInfoArrayPtr,
-    //                             int32_t NumRCs)
-    FunctionType *JitRegisterFunctionFnTy = FunctionType::get(
-        Types.VoidTy,
-        {Types.PtrTy, Types.PtrTy, Types.PtrTy, Types.PtrTy, Types.Int32Ty},
+    FunctionType *JitRegisterKernelFnTy = FunctionType::get(
+        Types.VoidTy, {Types.PtrTy, Types.PtrTy, Types.PtrTy, Types.PtrTy},
         /* isVarArg=*/false);
     FunctionCallee JitRegisterKernelFn = M.getOrInsertFunction(
-        "__proteus_register_function", JitRegisterFunctionFnTy);
+        "__proteus_register_kernel", JitRegisterKernelFnTy);
 
     return JitRegisterKernelFn;
   }
 
-  /// instrumentRegisterFunction instruments kernel functions following GPU
-  /// runtime registration with __proteus_register_function.
   void instrumentRegisterFunction(Module &M) {
     if (!RegisterFunctionName)
       return;
@@ -1922,75 +1395,22 @@ private:
       DEBUG(Logger::logs("proteus-pass")
             << "Instrumenting JIT function " << *FunctionToRegister << "\n");
       const auto &JFI = JitFunctionInfoMap[FunctionToRegister];
-      size_t NumRuntimeConstants = JFI.ConstantArgs.size();
+      for (const AnnotationRecord &R : JFI.Records)
+        if (!isScalarRuntimeConstantType(R.getType()) &&
+            R.getType() != RuntimeConstantType::ARRAY &&
+            R.getType() != RuntimeConstantType::OBJECT)
+          reportFatalError("Unsupported runtime constant type " +
+                           toString(R.getType()));
 
-      ArrayType *RuntimeConstantInfoPtrArrayTy =
-          ArrayType::get(Types.PtrTy, NumRuntimeConstants);
-
-      GlobalVariable *RuntimeConstantInfoPtrArray = new GlobalVariable(
-          M, RuntimeConstantInfoPtrArrayTy, false, GlobalValue::InternalLinkage,
-          ConstantAggregateZero::get(RuntimeConstantInfoPtrArrayTy),
-          ".proteus.rtconst.array." + FunctionToRegister->getName());
+      GlobalVariable *AnnotationTable =
+          emitAnnotationTable(M, FunctionToRegister->getName(), JFI.Records);
 
       IRBuilder<> Builder(RegisterCB->getNextNode());
-      for (size_t I = 0; I < NumRuntimeConstants; ++I) {
-        auto &RCInfo = JFI.ConstantArgs[I];
-
-        if (RCInfo.ArgInfo.Type == RuntimeConstantType::ARRAY) {
-          emitRuntimeConstantInfoArray(M, RCInfo, Builder,
-                                       RuntimeConstantInfoPtrArrayTy,
-                                       RuntimeConstantInfoPtrArray, I);
-        } else if (RCInfo.ArgInfo.Type == RuntimeConstantType::OBJECT) {
-          emitRuntimeConstantInfoObject(M, RCInfo, Builder,
-                                        RuntimeConstantInfoPtrArrayTy,
-                                        RuntimeConstantInfoPtrArray, I);
-        } else if (isScalarRuntimeConstantType(RCInfo.ArgInfo.Type)) {
-          emitRuntimeConstantInfoScalar(M, RCInfo, Builder,
-                                        RuntimeConstantInfoPtrArrayTy,
-                                        RuntimeConstantInfoPtrArray, I);
-        } else {
-          reportFatalError("Unsupported runtime constant type " +
-                           toString(RCInfo.ArgInfo.Type));
-        }
-      }
-
-      Value *NumRCsValue =
-          ConstantInt::get(Builder.getInt32Ty(), NumRuntimeConstants);
-
-      FunctionCallee JitRegisterFunction = getJitRegisterFunctionFn(M);
-
-      Builder.CreateCall(JitRegisterFunction,
+      Builder.CreateCall(getJitRegisterKernelFn(M),
                          {RegisterCB->getArgOperand(0),
                           RegisterCB->getArgOperand(1),
-                          RegisterCB->getArgOperand(2),
-                          RuntimeConstantInfoPtrArray, NumRCsValue});
-
-      auto HelperIt =
-          LambdaRegistrationHelpers.find(RegisterCB->getArgOperand(1));
-      if (HelperIt != LambdaRegistrationHelpers.end()) {
-        FunctionCallee RegisterLambdaHelper = getRegisterLambdaRegisterFunc(M);
-        Builder.CreateCall(RegisterLambdaHelper,
-                           {RegisterCB->getArgOperand(1), HelperIt->second});
-      }
+                          RegisterCB->getArgOperand(2), AnnotationTable});
     }
-  }
-
-  std::optional<RuntimeConstantType> getRCTypeForLLVMType(Type *Ty) {
-    if (Ty->isIntegerTy(1))
-      return RuntimeConstantType::BOOL;
-    if (Ty->isIntegerTy(8))
-      return RuntimeConstantType::INT8;
-    if (Ty->isIntegerTy(32))
-      return RuntimeConstantType::INT32;
-    if (Ty->isIntegerTy(64))
-      return RuntimeConstantType::INT64;
-    if (Ty->isFloatTy())
-      return RuntimeConstantType::FLOAT;
-    if (Ty->isDoubleTy())
-      return RuntimeConstantType::DOUBLE;
-    if (Ty->isPointerTy())
-      return RuntimeConstantType::PTR;
-    return std::nullopt;
   }
 
   // Detect a CUDA module by the presence of the __cuda_register_globals

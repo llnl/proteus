@@ -11,10 +11,10 @@
 
 #include "proteus/CompilerInterfaceTypes.h"
 #include "proteus/Error.h"
-#include "proteus/impl/CompilerInterfaceRuntimeConstantInfo.h"
+#include "proteus/impl/AnnotationRecord.h"
 #include "proteus/impl/Config.h"
 #include "proteus/impl/CoreDevice.h"
-#include "proteus/impl/LambdaRegistry.h"
+#include "proteus/impl/LambdaCallsite.h"
 #include "proteus/impl/RuntimeConstantTypeHelpers.h"
 
 #include <llvm/ADT/ArrayRef.h>
@@ -31,28 +31,28 @@ namespace proteus {
 
 using namespace llvm;
 
-// Recent specializations of one kernel, keyed by the raw launch inputs that
-// feed the specialization hash. Keys have a fixed per-kernel size.
+// Every specialization of a kernel must have the same key size.
 class LaunchMemo {
 public:
   static constexpr unsigned NumSlots = 4;
 
-  // Creates a disabled memo.
   LaunchMemo() = default;
 
-  // Creates a memo, disabled if any runtime constant is not a scalar.
-  LaunchMemo(ArrayRef<RuntimeConstantInfo *> RCInfoArray) {
-    if (!all_of(RCInfoArray, [](const RuntimeConstantInfo *RCInfo) {
-          return isScalarRuntimeConstantType(RCInfo->ArgInfo.Type);
+  LaunchMemo(ArrayRef<AnnotationRecord> Records) {
+    if (!all_of(Records, [](const AnnotationRecord &R) {
+          return isScalarRuntimeConstantType(R.getType());
         }))
       return;
 
     PrefixLen = 2 * sizeof(dim3) + sizeof(uint64_t) + CGConfigSize;
-    for (const auto *RCInfo : RCInfoArray) {
-      RuntimeConstantType Type = RCInfo->ArgInfo.Type;
+    for (const AnnotationRecord &R : Records) {
+      // Lambda records are encoded from the callsite runtime constants.
+      if (R.LambdaID != 0)
+        continue;
+      auto Type = R.getType();
       uint32_t Size = Type == RuntimeConstantType::PTR ? sizeof(void *)
                                                        : getSizeInBytes(Type);
-      Fields.push_back({static_cast<uint32_t>(RCInfo->ArgInfo.Pos), Size});
+      FieldSizes.push_back(Size);
       PrefixLen += Size;
     }
     Enabled = true;
@@ -64,13 +64,13 @@ public:
   bool isEnabled() const { return Enabled; }
 
   // Serializes the launch inputs into the key buffer.
-  void encode(void **KernelArgs, dim3 GridDim, dim3 BlockDim,
+  void encode(ArrayRef<RuntimeConstant> ArgRCs, dim3 GridDim, dim3 BlockDim,
               uint64_t PluginGeneration, const CodeGenerationConfig &CGConfig,
-              const LambdaRegistry::DeviceLaunchInfo &LaunchInfo) {
+              const LambdaCallsiteRuntimeConstantsMap &CallsiteRCs) {
     assert(Enabled && "Expected enabled launch memo");
 
     size_t Len = PrefixLen;
-    for (const auto &[CallsiteIndex, RCs] : LaunchInfo.CallsiteRuntimeConstants)
+    for (const auto &[CallsiteIndex, RCs] : CallsiteRCs)
       Len += sizeof(uint64_t) + RCs.size() * LambdaRCSize;
     if (KeyLen != 0 && Len != KeyLen)
       reportFatalError("Launch memo key size changed");
@@ -78,16 +78,17 @@ public:
     Key.resize_for_overwrite(Len);
 
     char *Out = Key.data();
-    for (const ArgField &F : Fields)
-      Out = putField(Out, KernelArgs[F.Pos], F.Size);
+    assert(ArgRCs.size() == FieldSizes.size() &&
+           "Expected one runtime constant per argument record");
+    for (size_t I = 0, E = FieldSizes.size(); I < E; ++I)
+      Out = putField(Out, &ArgRCs[I].Value, FieldSizes[I]);
     Out = put(Out, BlockDim);
     bool KeyGridDim =
         CGConfig.specializeDims() || CGConfig.specializeDimsRange();
     Out = put(Out, KeyGridDim ? GridDim : dim3{0, 0, 0});
     Out = put(Out, PluginGeneration);
     Out = putCGConfig(Out, CGConfig);
-    for (const auto &[CallsiteIndex, RCs] :
-         LaunchInfo.CallsiteRuntimeConstants) {
+    for (const auto &[CallsiteIndex, RCs] : CallsiteRCs) {
       Out = put(Out, static_cast<uint64_t>(CallsiteIndex));
       for (const auto &RC : RCs) {
         assert(isScalarRuntimeConstantType(RC.Type) &&
@@ -125,11 +126,6 @@ public:
   }
 
 private:
-  struct ArgField {
-    uint32_t Pos;
-    uint32_t Size;
-  };
-
   // Type, Pos, Offset, Value.
   static constexpr size_t LambdaRCSize = sizeof(RuntimeConstantType) +
                                          2 * sizeof(int32_t) +
@@ -181,7 +177,7 @@ private:
 
   char *slot(unsigned I) const { return Keys.get() + size_t(I) * KeyLen; }
 
-  SmallVector<ArgField, 6> Fields;
+  SmallVector<uint32_t, 6> FieldSizes;
   // Key of the current launch, reused so it allocates at most once.
   SmallVector<char, 0> Key;
   // NumSlots * KeyLen, set on first insert.

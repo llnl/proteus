@@ -2,11 +2,13 @@
 #define PROTEUS_PASS_HELPERS_H
 
 #include "proteus/Error.h"
-#include "proteus/impl/CompilerInterfaceRuntimeConstantInfo.h"
+#include "proteus/impl/AnnotationRecord.h"
 #include "proteus/impl/Logger.h"
+#include "proteus/impl/RuntimeConstantTypeHelpers.h"
 
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Module.h>
 #include <llvm/TargetParser/Triple.h>
 
@@ -40,7 +42,7 @@ namespace proteus {
 using namespace llvm;
 
 struct JitFunctionInfo {
-  SmallSetVector<RuntimeConstantInfo, 16> ConstantArgs;
+  SmallVector<AnnotationRecord, 8> Records;
   std::string ModuleIR;
 };
 
@@ -48,6 +50,15 @@ struct ModuleInfo {
   const Module &M;
   ModuleInfo(const Module &M) : M(M) {}
 };
+
+inline StringRef getGlobalString(const GlobalVariable &GV) {
+  if (!GV.hasInitializer())
+    return {};
+  auto *Data = dyn_cast<ConstantDataSequential>(GV.getInitializer());
+  if (!Data || !Data->isString())
+    return {};
+  return Data->isCString() ? Data->getAsCString() : Data->getAsString();
+}
 
 inline bool isDebugOutputEnabled() {
   auto GetEnvVar = []() {
@@ -151,28 +162,6 @@ inline bool isDeviceKernel(const Function *F) {
 namespace llvm {
 
 using namespace proteus;
-
-template <> struct DenseMapInfo<RuntimeConstantInfo> {
-  static inline RuntimeConstantInfo getEmptyKey() {
-    RuntimeConstantInfo K{BEGIN, -1};
-    return K;
-  }
-
-  static inline RuntimeConstantInfo getTombstoneKey() {
-    RuntimeConstantInfo K{END, -1};
-    return K;
-  }
-
-  static unsigned getHashValue(const RuntimeConstantInfo &Val) {
-    return hash_combine(Val.ArgInfo.Type, Val.ArgInfo.Pos);
-  }
-
-  static bool isEqual(const RuntimeConstantInfo &LHS,
-                      const RuntimeConstantInfo &RHS) {
-    return ((LHS.ArgInfo.Type == RHS.ArgInfo.Type) &&
-            (LHS.ArgInfo.Pos == RHS.ArgInfo.Pos));
-  }
-};
 
 inline bool isDeviceKernelHostStub(
     const DenseMap<Value *, GlobalVariable *> &StubToKernelMap, Function &Fn) {

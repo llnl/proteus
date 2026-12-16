@@ -12,6 +12,8 @@
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/MemoryBuffer.h>
 
+#include "AnnotationBuilder.h"
+#include "AnnotationManifest.h"
 #include "Helpers.h"
 #include "Types.h"
 
@@ -47,47 +49,26 @@ public:
   void
   parseAnnotations(MapVector<Function *, JitFunctionInfo> &JitFunctionInfoMap,
                    const DenseMap<Value *, GlobalVariable *> &StubToKernelMap,
-                   bool ForceJitAnnotateAll);
+                   bool ForceJitAnnotateAll, DeviceManifest &Manifest);
 
 private:
+  using RecordMap = MapVector<Function *, SmallVector<AnnotationRecord, 8>>;
+
   Module &M;
   ProteusTypes Types;
 
-  SmallString<64> getUniqueManifestFilename();
+  void addKernelRecordsToManifest(const RecordMap &Records,
+                                  DeviceManifest &Manifest);
 
-  void appendToGlobalAnnotations(SmallVector<Constant *> &NewAnnotations);
-
-  Constant *createJitAnnotation(
-      Function *F, const SmallSetVector<RuntimeConstantInfo, 16> &ConstantArgs);
-
-  void createDeviceManifestFile(
-      MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>>
-          &RCInfoMap);
-
-  void parseJitArgAnnotations(
-      SmallPtrSetImpl<Function *> &JitArgAnnotations,
-      MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>>
-          &RCInfoMap);
-
-  void parseJitArrayAnnotations(
-      SmallPtrSetImpl<Function *> &JitArrayAnnotations,
-      MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>>
-          &RCInfoMap);
-
-  void parseJitObjectAnnotations(
-      SmallPtrSetImpl<Function *> &JitObjectAnnotations,
-      MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>>
-          &RCInfoMap);
+  void parseMarkerAnnotations(RecordMap &Records);
 
   void parseJitGlobalAnnotations(
       const DenseMap<Value *, GlobalVariable *> &StubToKernelMap,
-      MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>>
-          &RCInfoMap);
+      RecordMap &Records);
 
-  void parseManifestFileAnnotations(
+  void parseManifestRecords(
       const DenseMap<Value *, GlobalVariable *> &StubToKernelMap,
-      MapVector<Function *, SmallSetVector<RuntimeConstantInfo, 16>>
-          &RCInfoMap);
+      const DeviceManifest &Manifest, RecordMap &Records);
 
   void removeJitGlobalAnnotations();
   void removeProteusLambdaAnnotations();

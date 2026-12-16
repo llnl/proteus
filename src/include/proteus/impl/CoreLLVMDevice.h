@@ -13,7 +13,7 @@
 
 #include "proteus/impl/CoreDevice.h"
 #include "proteus/impl/GlobalVarInfo.h"
-#include "proteus/impl/LambdaRegistry.h"
+#include "proteus/impl/LambdaCallsite.h"
 #include "proteus/impl/TransformArgumentSpecialization.h"
 #include "proteus/impl/TransformLambdaSpecialization.h"
 #include "proteus/impl/TransformSharedArray.h"
