@@ -112,3 +112,6 @@ proteus_register_jit_pass_plugin(
     PLUGIN_TARGET JITTestPass)
 CREATE_CPU_TEST(modify_gvar modify_gvar.cpp)
 CREATE_CPU_TEST(jit_eh jit_eh.cpp)
+if(PROTEUS_OFF_BY_DEFAULT)
+    CREATE_CPU_TEST(off_by_default off_by_default.cpp)
+endif()

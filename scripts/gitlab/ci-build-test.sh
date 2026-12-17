@@ -6,6 +6,7 @@ echo "### Start ci-build-test $(date)"
 
 WORKDIR="/tmp/proteus-ci-${CI_JOB_ID}"
 PROJECT_DIR="$(cd "${CI_PROJECT_DIR}" && pwd -P)"
+OFF_BY_DEFAULT_CI="${PROTEUS_CI_OFF_BY_DEFAULT:-0}"
 ENABLE_CODECOV_UPLOAD=0
 PYTHON_BIN=python
 PYTHON_VERSION=3.12
@@ -15,6 +16,12 @@ fi
 mkdir -p "${WORKDIR}"
 WORKDIR="$(cd "${WORKDIR}" && pwd -P)"
 cd "${WORKDIR}"
+
+if [ "${OFF_BY_DEFAULT_CI}" = "1" ] &&
+   { [ "${CI_MACHINE}" != "tioga" ] || [ "${PROTEUS_CI_ROCM_VERSION:-}" != "6.4.3" ]; }; then
+  echo "Off-by-default CI requires Tioga with ROCm 6.4.3"
+  exit 1
+fi
 
 run_ctest() {
   local label="${1}"
@@ -105,17 +112,23 @@ CMAKE_OPTIONS="-DLLVM_INSTALL_DIR=$LLVM_INSTALL_DIR"
 CMAKE_OPTIONS+=" -DCMAKE_BUILD_TYPE=Release"
 CMAKE_OPTIONS+=" -DCMAKE_C_COMPILER=$LLVM_INSTALL_DIR/bin/clang -DCMAKE_CXX_COMPILER=$LLVM_INSTALL_DIR/bin/clang++"
 CMAKE_OPTIONS+=" -DENABLE_DEVELOPER_COMPILER_FLAGS=on"
-if [ "${PROTEUS_CI_ROCM_VERSION:-}" = "10.0" ] \
-   && [ ! -f "${ROCM_PATH}/lib/llvm/lib/objects-Release/obj.MLIRCAPIDebug/Debug.cpp.o" ]; then
-  # The current site ROCm 10.0 installation has an incomplete MLIR CMake
-  # package: MLIRTargets.cmake exports this object, but it was not installed.
-  # Keep testing the LLVM 23/HIP configuration while the package is repaired.
-  echo "=> Disabling MLIR: ROCm 10.0 MLIR package is incomplete"
+if [ "${OFF_BY_DEFAULT_CI}" = "1" ]; then
   CMAKE_OPTIONS+=" -DPROTEUS_ENABLE_MLIR=off"
+  CMAKE_OPTIONS+=" -DPROTEUS_ENABLE_PYTHON=off"
+  CMAKE_OPTIONS+=" -DPROTEUS_OFF_BY_DEFAULT=on"
 else
-  CMAKE_OPTIONS+=" -DPROTEUS_ENABLE_MLIR=on"
+  if [ "${PROTEUS_CI_ROCM_VERSION:-}" = "10.0" ] \
+     && [ ! -f "${ROCM_PATH}/lib/llvm/lib/objects-Release/obj.MLIRCAPIDebug/Debug.cpp.o" ]; then
+    # The current site ROCm 10.0 installation has an incomplete MLIR CMake
+    # package: MLIRTargets.cmake exports this object, but it was not installed.
+    # Keep testing the LLVM 23/HIP configuration while the package is repaired.
+    echo "=> Disabling MLIR: ROCm 10.0 MLIR package is incomplete"
+    CMAKE_OPTIONS+=" -DPROTEUS_ENABLE_MLIR=off"
+  else
+    CMAKE_OPTIONS+=" -DPROTEUS_ENABLE_MLIR=on"
+  fi
+  CMAKE_OPTIONS+=" -DPROTEUS_ENABLE_PYTHON=on"
 fi
-CMAKE_OPTIONS+=" -DPROTEUS_ENABLE_PYTHON=on"
 CMAKE_OPTIONS+=" -DENABLE_TESTS=on"
 CMAKE_OPTIONS+=" -DENABLE_COVERAGE=$([ "${ENABLE_CODECOV_UPLOAD}" = "1" ] && echo on || echo off)"
 CMAKE_OPTIONS+=${CMAKE_OPTIONS_MACHINE}
@@ -130,6 +143,13 @@ cmake "${PROJECT_DIR}" ${CMAKE_OPTIONS} 2>&1 | tee cmake_output.log
 if grep -q "Manually-specified variables were not used by the project:" cmake_output.log; then
     echo "Error: Unused variables detected"
     exit 1
+fi
+if [ "${OFF_BY_DEFAULT_CI}" = "1" ]; then
+  cmake --build . --target off_by_default off_by_default.HIP --parallel 8
+  env -u PROTEUS_DISABLE ctest -T test \
+    -R '^off_by_default(\.HIP)?$' --output-on-failure
+  popd
+  exit 0
 fi
 make -j
 

@@ -1,6 +1,10 @@
 #ifndef PROTEUS_CONFIG_H
 #define PROTEUS_CONFIG_H
 
+#ifndef PROTEUS_OFF_BY_DEFAULT
+#define PROTEUS_OFF_BY_DEFAULT 0
+#endif
+
 #include "proteus/Error.h"
 #include "proteus/impl/Logger.h"
 
@@ -461,7 +465,8 @@ private:
         ProteusNvccBin(getEnvOrDefaultString("PROTEUS_NVCC_BIN")) {
     ProteusUseStoredCache =
         getEnvOrDefaultBool("PROTEUS_USE_STORED_CACHE", true);
-    ProteusDisable = getEnvOrDefaultBool("PROTEUS_DISABLE", false);
+    ProteusDisable =
+        getEnvOrDefaultBool("PROTEUS_DISABLE", PROTEUS_OFF_BY_DEFAULT);
     ProteusDumpLLVMIR = getEnvOrDefaultBool("PROTEUS_DUMP_LLVM_IR", false);
     ProteusRelinkGlobalsByCopy =
         getEnvOrDefaultBool("PROTEUS_RELINK_GLOBALS_BY_COPY", false);

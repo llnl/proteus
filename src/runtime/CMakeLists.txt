@@ -78,6 +78,8 @@ add_library(proteusCore INTERFACE)
 add_library(proteusFrontend INTERFACE)
 
 target_compile_definitions(proteus PRIVATE ${LLVM_DEFINITIONS})
+target_compile_definitions(proteus PUBLIC
+  PROTEUS_OFF_BY_DEFAULT=$<BOOL:${PROTEUS_OFF_BY_DEFAULT}>)
 target_compile_definitions(proteusCore INTERFACE ${LLVM_DEFINITIONS})
 target_compile_definitions(proteus PUBLIC ${PROTEUS_LLVM_PASSPLUGIN_DEFINITIONS})
 target_compile_definitions(proteusCore

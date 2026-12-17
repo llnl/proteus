@@ -63,3 +63,11 @@ variables:
 
 build-and-test-tioga:
   extends: [.base-job, .build-variants]
+
+build-off-by-default-tioga:
+  extends: .base-job
+  rules:
+    - if: '$PROTEUS_CI_ROCM_VERSION == "6.4.3"'
+  variables:
+    PROTEUS_CI_OFF_BY_DEFAULT: "1"
+    PROTEUS_CI_BUILD_SHARED: "off"
