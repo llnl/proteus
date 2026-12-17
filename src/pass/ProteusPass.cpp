@@ -1236,12 +1236,11 @@ private:
     //                 uint64_t *FunctorIdOpt,
     //                 void *OriginalFn)
 
-    FunctionType *JitEntryFnTy =
-        FunctionType::get(Types.PtrTy,
-                          {Types.PtrTy, Types.PtrTy, Types.Int32Ty, Types.PtrTy,
-                           Types.PtrTy, Types.Int32Ty, Types.PtrTy,
-                           Types.PtrTy},
-                          /* isVarArg=*/false);
+    FunctionType *JitEntryFnTy = FunctionType::get(
+        Types.PtrTy,
+        {Types.PtrTy, Types.PtrTy, Types.Int32Ty, Types.PtrTy, Types.PtrTy,
+         Types.Int32Ty, Types.PtrTy, Types.PtrTy},
+        /* isVarArg=*/false);
     FunctionCallee JitEntryFn =
         M.getOrInsertFunction("__proteus_entry", JitEntryFnTy);
 

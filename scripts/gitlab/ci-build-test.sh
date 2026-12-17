@@ -146,8 +146,32 @@ if grep -q "Manually-specified variables were not used by the project:" cmake_ou
 fi
 if [ "${OFF_BY_DEFAULT_CI}" = "1" ]; then
   cmake --build . --target off_by_default off_by_default.HIP --parallel 8
-  env -u PROTEUS_DISABLE ctest -T test \
-    -R '^off_by_default(\.HIP)?$' --output-on-failure
+  FILECHECK_BIN="$(sed -n 's/^FILECHECK:FILEPATH=//p' CMakeCache.txt)"
+  test -x "${FILECHECK_BIN}"
+
+  # First verify the compiled default with PROTEUS_DISABLE unset.
+  env -u PROTEUS_DISABLE PROTEUS_TRACE_OUTPUT='specialization;kernel-trace' \
+    PROTEUS_CACHE_DIR="${WORKDIR}/off-default-cpu-cache" \
+    ./tests/cpu/off_by_default | tee off-default-cpu.log
+  "${FILECHECK_BIN}" "${PROJECT_DIR}/tests/cpu/off_by_default.cpp" \
+    --check-prefix=DEFAULT < off-default-cpu.log
+  env -u PROTEUS_DISABLE PROTEUS_TRACE_OUTPUT='specialization;kernel-trace' \
+    PROTEUS_CACHE_DIR="${WORKDIR}/off-default-gpu-cache" \
+    ./tests/gpu/off_by_default.HIP | tee off-default-gpu.log
+  "${FILECHECK_BIN}" "${PROJECT_DIR}/tests/gpu/off_by_default.cpp" \
+    --check-prefix=DEFAULT < off-default-gpu.log
+
+  # Then verify that the environment override enables JIT specialization.
+  env PROTEUS_DISABLE=0 PROTEUS_TRACE_OUTPUT='specialization;kernel-trace' \
+    PROTEUS_CACHE_DIR="${WORKDIR}/off-default-cpu-cache" \
+    ./tests/cpu/off_by_default | tee enabled-cpu.log
+  "${FILECHECK_BIN}" "${PROJECT_DIR}/tests/cpu/off_by_default.cpp" \
+    --check-prefix=ENABLED < enabled-cpu.log
+  env PROTEUS_DISABLE=0 PROTEUS_TRACE_OUTPUT='specialization;kernel-trace' \
+    PROTEUS_CACHE_DIR="${WORKDIR}/off-default-gpu-cache" \
+    ./tests/gpu/off_by_default.HIP | tee enabled-gpu.log
+  "${FILECHECK_BIN}" "${PROJECT_DIR}/tests/gpu/off_by_default.cpp" \
+    --check-prefix=ENABLED < enabled-gpu.log
   popd
   exit 0
 fi
