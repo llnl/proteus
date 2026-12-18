@@ -19,10 +19,16 @@ using namespace llvm;
 
 // NOLINTBEGIN(readability-identifier-naming)
 
+// OriginalFn is the retained AOT body. Passing its address to this runtime
+// entry prevents inlining it into its original callers, even at -O3; the body
+// itself still receives the application's normal optimization passes.
 extern "C" __attribute__((used)) void *
 __proteus_entry(char *FnName, char *IR, int IRSize, void **Args,
                 RuntimeConstantInfo **RCInfoArrayPtr, int NumRuntimeConstants,
-                uint64_t *FunctorIdOpt = nullptr) {
+                uint64_t *FunctorIdOpt, void *OriginalFn) {
+  if (Config::get().ProteusDisable)
+    return OriginalFn;
+
   TIMESCOPE("__proteus_entry");
   JitEngineHost &Jit = JitEngineHost::instance();
   ArrayRef<RuntimeConstantInfo *> RCInfoArray{

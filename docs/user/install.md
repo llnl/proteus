@@ -56,8 +56,12 @@ The top-level `CMakeLists.txt` currently defines the following build options:
 * `PROTEUS_ENABLE_MLIR`: enable the MLIR backend.
 * `PROTEUS_ENABLE_HIP`: enable HIP support.
 * `PROTEUS_ENABLE_CUDA`: enable CUDA support.
+* `PROTEUS_OFF_BY_DEFAULT`: disable the Proteus runtime by default (default: `OFF`). Set `PROTEUS_DISABLE=0` or call `proteus::enable()` to enable it at runtime.
 * `ENABLE_DEVELOPER_COMPILER_FLAGS`: enable additional warning flags intended for development.
 * `PROTEUS_INSTALL_IMPL_HEADERS`: install implementation headers in addition to the public API headers.
+
+When Proteus is disabled, annotated host functions run their compiled bodies
+and GPU kernels launch directly, without JIT compilation.
 
 !!! info "Host, CUDA, and HIP support"
     Proteus always supports host JIT compilation.

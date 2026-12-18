@@ -1233,13 +1233,14 @@ private:
     //                 void **Args,
     //                 RuntimeConstantInfo **RCInfoArrayPtr,
     //                 int32_t NumRCs,
-    //                 uint64_t *FunctorIdOpt)
+    //                 uint64_t *FunctorIdOpt,
+    //                 void *OriginalFn)
 
-    FunctionType *JitEntryFnTy =
-        FunctionType::get(Types.PtrTy,
-                          {Types.PtrTy, Types.PtrTy, Types.Int32Ty, Types.PtrTy,
-                           Types.PtrTy, Types.Int32Ty, Types.PtrTy},
-                          /* isVarArg=*/false);
+    FunctionType *JitEntryFnTy = FunctionType::get(
+        Types.PtrTy,
+        {Types.PtrTy, Types.PtrTy, Types.Int32Ty, Types.PtrTy, Types.PtrTy,
+         Types.Int32Ty, Types.PtrTy, Types.PtrTy},
+        /* isVarArg=*/false);
     FunctionCallee JitEntryFn =
         M.getOrInsertFunction("__proteus_entry", JitEntryFnTy);
 
@@ -1430,14 +1431,17 @@ private:
     // runtime entry point that compiles and links.
     // Replace jit'ed function with a stub function.
     std::string FnName = JITFn->getName().str();
-    JITFn->setName("");
+    JITFn->setName(".proteus.aot." + FnName);
     Function *StubFn = Function::Create(JITFn->getFunctionType(),
                                         JITFn->getLinkage(), FnName, M);
     // We need copy attributes as the can affect affect the ABI, such as
     // 'byval', 'byref' for parameters.
     StubFn->setAttributes(JITFn->getAttributes());
     JITFn->replaceAllUsesWith(StubFn);
-    JITFn->eraseFromParent();
+    // Retain the original body for launches made while Proteus is disabled.
+    // The externally visible symbol remains the dispatch stub.
+    JITFn->setLinkage(GlobalValue::InternalLinkage);
+    JITFn->setComdat(nullptr);
 
     // Replace the body of the jit'ed function to call the jit entry, grab the
     // address of the specialized jit version and execute it.
@@ -1548,7 +1552,7 @@ private:
         JitEntryFn,
         {FnNameGlobal, StrIRGlobal, Builder.getInt32(JFI.ModuleIR.size()),
          ArgPtrs, RuntimeConstantInfoPtrArray,
-         Builder.getInt32(NumRuntimeConstants), FunctorIdOpt});
+         Builder.getInt32(NumRuntimeConstants), FunctorIdOpt, JITFn});
     SmallVector<Value *, 8> Args;
     for (auto &Arg : StubFn->args())
       Args.push_back(&Arg);

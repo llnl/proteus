@@ -12,7 +12,7 @@ through environment variables.
 | `PROTEUS_SPECIALIZE_DIMS` | `0` or `1` (default: `1`) | Specialize JIT kernels for launch dimensions |
 | `PROTEUS_SPECIALIZE_DIMS_RANGE` | `0` or `1` (default: `0` on CUDA builds, `1` otherwise) | Specialize JIT kernels for launch-dimension ranges |
 | `PROTEUS_CODEGEN` | `"rtc"`, `"serial"`, `"parallel"` (default: `"rtc"`) | Use RTC, serial, or parallel code generation |
-| `PROTEUS_DISABLE` | `0` or `1` (default: `0`) | Disable Proteus (no JIT compilation) |
+| `PROTEUS_DISABLE` | `0` or `1` (default: `0`, or `1` with `PROTEUS_OFF_BY_DEFAULT=ON`) | Disable Proteus (no JIT compilation); an explicit value overrides the build default |
 | `PROTEUS_DUMP_LLVM_IR` | `0` or `1` (default: `0`) | Dump LLVM IR of JIT modules in the directory `.proteus-dump` |
 | `PROTEUS_RELINK_GLOBALS_BY_COPY` | `0` or `1` (default: `0`) | Relink device global variables at kernel launch instead of ELF patching |
 | `PROTEUS_KERNEL_CLONE` | `"link-clone-prune"`, `"link-clone-light"`, `"cross-clone"` (default: `"cross-clone"`) | Cloning method for JIT module creation |

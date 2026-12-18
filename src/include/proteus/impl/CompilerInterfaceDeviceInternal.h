@@ -9,10 +9,7 @@ inline auto __proteus_launch_kernel_internal(void *Kernel, dim3 GridDim,
   using namespace llvm;
   using namespace proteus;
 
-  static const bool IsProteusDisabledEnvVar =
-      getEnvOrDefaultBool("PROTEUS_DISABLE", false);
-
-  if (IsProteusDisabledEnvVar) {
+  if (Config::get().ProteusDisable) {
     return proteus::launchKernelDirect(
         Kernel, GridDim, BlockDim, KernelArgs, ShmemSize,
         static_cast<typename JitDeviceImplT::DeviceStream_t>(Stream));
