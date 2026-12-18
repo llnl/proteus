@@ -144,7 +144,7 @@ $(document).ready(function() { init_codefold(0); });
 <div class="line"><a id="l00039" name="l00039"></a><span class="lineno">   39</span>    <a class="code hl_define" href="TimeTracing_8h.html#a89580e6cdce0b3914a178735fa22a951">TIMESCOPE</a>(DispatcherDevice, optimizeModule);</div>
 <div class="line"><a id="l00040" name="l00040"></a><span class="lineno">   40</span> </div>
 <div class="line"><a id="l00041" name="l00041"></a><span class="lineno">   41</span>    <span class="keywordflow">if</span> (JitT::optimizesBeforeCodegen(CGConfig.codeGenOption())) {</div>
-<div class="line"><a id="l00042" name="l00042"></a><span class="lineno">   42</span>      <a class="code hl_function" href="namespaceproteus.html#a148a49d668e7ad949b42639f696af2b0">proteus::optimizeIR</a>(M, Jit.getDeviceArch(),</div>
+<div class="line"><a id="l00042" name="l00042"></a><span class="lineno">   42</span>      <a class="code hl_function" href="namespaceproteus.html#a148a49d668e7ad949b42639f696af2b0">proteus::optimizeIR</a>(M, <a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a>.getDeviceArch(),</div>
 <div class="line"><a id="l00043" name="l00043"></a><span class="lineno">   43</span>                          OptimizationPipelineConfig(CGConfig));</div>
 <div class="line"><a id="l00044" name="l00044"></a><span class="lineno">   44</span>      <span class="keywordflow">return</span>;</div>
 <div class="line"><a id="l00045" name="l00045"></a><span class="lineno">   45</span>    }</div>
@@ -157,7 +157,7 @@ $(document).ready(function() { init_codefold(0); });
 <div class="line"><a id="l00052" name="l00052"></a><span class="lineno">   52</span>  codegenModule(Module &amp;M, <span class="keyword">const</span> CodeGenerationConfig &amp;CGConfig)<span class="keyword"> override </span>{</div>
 <div class="line"><a id="l00053" name="l00053"></a><span class="lineno">   53</span>    <a class="code hl_define" href="TimeTracing_8h.html#a89580e6cdce0b3914a178735fa22a951">TIMESCOPE</a>(DispatcherDevice, codegenModule);</div>
 <div class="line"><a id="l00054" name="l00054"></a><span class="lineno">   54</span> </div>
-<div class="line"><a id="l00055" name="l00055"></a><span class="lineno">   55</span>    <span class="keyword">auto</span> ObjBuf = Jit.codegenObject(M, Jit.GlobalLinkedBinaries, CGConfig);</div>
+<div class="line"><a id="l00055" name="l00055"></a><span class="lineno">   55</span>    <span class="keyword">auto</span> ObjBuf = <a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a>.codegenObject(M, <a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a>.GlobalLinkedBinaries, CGConfig);</div>
 <div class="line"><a id="l00056" name="l00056"></a><span class="lineno">   56</span>    <span class="keywordflow">if</span> (!ObjBuf)</div>
 <div class="line"><a id="l00057" name="l00057"></a><span class="lineno">   57</span>      <a class="code hl_function" href="namespaceproteus.html#a650a5e86664ceef3bc70535384175cee">reportFatalError</a>(<span class="stringliteral">&quot;Expected non-null object library&quot;</span>);</div>
 <div class="line"><a id="l00058" name="l00058"></a><span class="lineno">   58</span> </div>
@@ -178,7 +178,7 @@ $(document).ready(function() { init_codefold(0); });
 <div class="line"><a id="l00073" name="l00073"></a><span class="lineno">   73</span>        KernelArgs, ShmemSize, DevStream);</div>
 <div class="line"><a id="l00074" name="l00074"></a><span class="lineno">   74</span>  }</div>
 <div class="line"><a id="l00075" name="l00075"></a><span class="lineno">   75</span> </div>
-<div class="line"><a id="l00076" name="l00076"></a><span class="lineno">   76</span>  StringRef getDeviceArch()<span class="keyword"> const override </span>{ <span class="keywordflow">return</span> Jit.getDeviceArch(); }</div>
+<div class="line"><a id="l00076" name="l00076"></a><span class="lineno">   76</span>  StringRef getDeviceArch()<span class="keyword"> const override </span>{ <span class="keywordflow">return</span> <a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a>.getDeviceArch(); }</div>
 <div class="line"><a id="l00077" name="l00077"></a><span class="lineno">   77</span> </div>
 <div class="line"><a id="l00078" name="l00078"></a><span class="lineno">   78</span>  <span class="keywordtype">void</span> *lookupFunction(StringRef BaseName, <span class="keyword">const</span> HashT &amp;ModuleHash)<span class="keyword"> override </span>{</div>
 <div class="line"><a id="l00079" name="l00079"></a><span class="lineno">   79</span>    HashT HashValue = <a class="code hl_function" href="namespaceproteus.html#a5c9329e9beea01382f00768b8138b232">hash</a>(BaseName, ModuleHash);</div>
@@ -225,12 +225,12 @@ $(document).ready(function() { init_codefold(0); });
 <div class="line"><a id="l00120" name="l00120"></a><span class="lineno">  120</span>  }</div>
 <div class="line"><a id="l00121" name="l00121"></a><span class="lineno">  121</span> </div>
 <div class="line"><a id="l00122" name="l00122"></a><span class="lineno">  122</span><span class="keyword">protected</span>:</div>
-<div class="line"><a id="l00123" name="l00123"></a><span class="lineno">  123</span>  DispatcherDevice(<span class="keyword">const</span> std::string &amp;Label, TargetModelType TM, JitT &amp;Jit)</div>
-<div class="line"><a id="l00124" name="l00124"></a><span class="lineno">  124</span>      : Dispatcher(Label, TM), Jit(Jit), CodeCache(Label) {}</div>
+<div class="line"><a id="l00123" name="l00123"></a><span class="lineno">  123</span>  DispatcherDevice(<span class="keyword">const</span> std::string &amp;Label, TargetModelType TM, JitT &amp;<a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a>)</div>
+<div class="line"><a id="l00124" name="l00124"></a><span class="lineno">  124</span>      : Dispatcher(Label, TM), <a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a>(<a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a>), CodeCache(Label) {}</div>
 <div class="line"><a id="l00125" name="l00125"></a><span class="lineno">  125</span> </div>
 <div class="line"><a id="l00126" name="l00126"></a><span class="lineno">  126</span>  <span class="keyword">virtual</span> <span class="keywordtype">void</span> linkDeviceLibraries(Module &amp;M) = 0;</div>
 <div class="line"><a id="l00127" name="l00127"></a><span class="lineno">  127</span> </div>
-<div class="line"><a id="l00128" name="l00128"></a><span class="lineno">  128</span>  JitT &amp;Jit;</div>
+<div class="line"><a id="l00128" name="l00128"></a><span class="lineno">  128</span>  JitT &amp;<a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a>;</div>
 <div class="line"><a id="l00129" name="l00129"></a><span class="lineno">  129</span> </div>
 <div class="line"><a id="l00130" name="l00130"></a><span class="lineno">  130</span><span class="keyword">private</span>:</div>
 <div class="line"><a id="l00131" name="l00131"></a><span class="lineno">  131</span>  <span class="comment">// Skipping optimization on the RTC path leaves the runtime compiler in charge</span></div>
@@ -267,6 +267,7 @@ $(document).ready(function() { init_codefold(0); });
 <div class="line"><a id="l00162" name="l00162"></a><span class="lineno">  162</span><span class="preprocessor">#endif </span><span class="comment">// PROTEUS_FRONTEND_DISPATCHER_DEVICE_H</span></div>
 <div class="ttc" id="aCompiledLibrary_8h_html"><div class="ttname"><a href="CompiledLibrary_8h.html">CompiledLibrary.h</a></div></div>
 <div class="ttc" id="aCompilerInterfaceDevice_8cpp_html_a7a4bfe63d50718131003cf5b4d2bb0d8"><div class="ttname"><a href="CompilerInterfaceDevice_8cpp.html#a7a4bfe63d50718131003cf5b4d2bb0d8">KernelName</a></div><div class="ttdeci">void char * KernelName</div><div class="ttdef"><b>Definition</b> CompilerInterfaceDevice.cpp:62</div></div>
+<div class="ttc" id="aCompilerInterfaceHost_8cpp_html_a7b0939b3daa7f173ed5ec0ee1e413716"><div class="ttname"><a href="CompilerInterfaceHost_8cpp.html#a7b0939b3daa7f173ed5ec0ee1e413716">Jit</a></div><div class="ttdeci">JitEngineHost &amp; Jit</div><div class="ttdef"><b>Definition</b> CompilerInterfaceHost.cpp:33</div></div>
 <div class="ttc" id="aConfig_8h_html"><div class="ttname"><a href="Config_8h.html">Config.h</a></div></div>
 <div class="ttc" id="aCoreDevice_8h_html"><div class="ttname"><a href="CoreDevice_8h.html">CoreDevice.h</a></div></div>
 <div class="ttc" id="aCoreLLVMDevice_8h_html"><div class="ttname"><a href="CoreLLVMDevice_8h.html">CoreLLVMDevice.h</a></div></div>

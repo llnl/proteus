@@ -73,6 +73,6 @@ var searchData=
   ['success_70',['success',['../classproteus_1_1LambdaArgVisitor.html#abc8a5b407e12480ea368b1d85f9f90ee',1,'proteus::LambdaArgVisitor::success()'],['../classproteus_1_1LambdaInstUseVisitor.html#a3c2221e638b72d349fb474efa3b10206',1,'proteus::LambdaInstUseVisitor::success()']]],
   ['suffix_71',['suffix',['../classproteus_1_1KernelName.html#a4eaa974374766e2b3e2048f620a72353',1,'proteus::KernelName']]],
   ['swap_72',['swap',['../structproteus_1_1LambdaRegistry_1_1DeviceLaunchInfo.html#a58c4941ec05f042fe98a3efc05bab8af',1,'proteus::LambdaRegistry::DeviceLaunchInfo']]],
-  ['switch_73',['switch',['../CompilerInterfaceDevice_8cpp.html#af51c07e134b06f6d3010b7210a464615',1,'CompilerInterfaceDevice.cpp']]],
+  ['switch_73',['switch',['../CompilerInterfaceDevice_8cpp.html#af51c07e134b06f6d3010b7210a464615',1,'switch(static_cast&lt; RuntimeConstantType &gt;(Type)):&#160;CompilerInterfaceDevice.cpp'],['../CompilerInterfaceHost_8cpp.html#af51c07e134b06f6d3010b7210a464615',1,'switch(static_cast&lt; RuntimeConstantType &gt;(Type)):&#160;CompilerInterfaceHost.cpp']]],
   ['syncthreads_74',['syncThreads',['../namespaceproteus_1_1builtins_1_1gpu.html#aecd2c6ff1d049982fc7a7c9e399701d7',1,'proteus::builtins::gpu']]]
 ];

@@ -21,7 +21,7 @@
       
       
       <link rel="icon" href="../../assets/proteus-logo.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -53,7 +53,7 @@
     
       <link rel="stylesheet" href="../../stylesheets/extra.css">
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -1151,9 +1151,12 @@ prefix. CI currently covers LLVM 19/20/22 with CUDA 12.2 and AMD ROCm versions
 <li><code>PROTEUS_ENABLE_MLIR</code>: enable the MLIR backend.</li>
 <li><code>PROTEUS_ENABLE_HIP</code>: enable HIP support.</li>
 <li><code>PROTEUS_ENABLE_CUDA</code>: enable CUDA support.</li>
+<li><code>PROTEUS_OFF_BY_DEFAULT</code>: disable the Proteus runtime by default (default: <code>OFF</code>). Set <code>PROTEUS_DISABLE=0</code> or call <code>proteus::enable()</code> to enable it at runtime.</li>
 <li><code>ENABLE_DEVELOPER_COMPILER_FLAGS</code>: enable additional warning flags intended for development.</li>
 <li><code>PROTEUS_INSTALL_IMPL_HEADERS</code>: install implementation headers in addition to the public API headers.</li>
 </ul>
+<p>When Proteus is disabled, annotated host functions run their compiled bodies
+and GPU kernels launch directly, without JIT compilation.</p>
 <div class="admonition info">
 <p class="admonition-title">Host, CUDA, and HIP support</p>
 <p>Proteus always supports host JIT compilation.

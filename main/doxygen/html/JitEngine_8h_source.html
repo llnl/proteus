@@ -147,7 +147,7 @@ $(document).ready(function() { init_codefold(0); });
 <div class="line"><a id="l00041" name="l00041"></a><span class="lineno">   41</span><span class="keyword">protected</span>:</div>
 <div class="line"><a id="l00042" name="l00042"></a><span class="lineno">   42</span>  SmallVector&lt;RuntimeConstant&gt;</div>
 <div class="line"><a id="l00043" name="l00043"></a><span class="lineno">   43</span>  <a class="code hl_function" href="classproteus_1_1JitEngine.html#a6aa61854e18dd9f06a0a71e9470faf84">getRuntimeConstantValues</a>(<span class="keywordtype">void</span> **KernelArgs,</div>
-<div class="line"><a id="l00044" name="l00044"></a><span class="lineno">   44</span>                           ArrayRef&lt;RuntimeConstantInfo *&gt; RCInfoArray);</div>
+<div class="line"><a id="l00044" name="l00044"></a><span class="lineno">   44</span>                           ArrayRef&lt;RuntimeConstantInfo *&gt; <a class="code hl_variable" href="CompilerInterfaceHost_8cpp.html#affef93b0b8904b118d76664511e21c0f">RCInfoArray</a>);</div>
 <div class="line"><a id="l00045" name="l00045"></a><span class="lineno">   45</span> </div>
 <div class="line"><a id="l00046" name="l00046"></a><span class="lineno">   46</span>  <a class="code hl_function" href="classproteus_1_1JitEngine.html#a099660d97f27dcf3c05f82f069dcb90a">JitEngine</a>();</div>
 <div class="line"><a id="l00047" name="l00047"></a><span class="lineno">   47</span>};</div>
@@ -156,13 +156,14 @@ $(document).ready(function() { init_codefold(0); });
 <div class="line"><a id="l00049" name="l00049"></a><span class="lineno">   49</span>} <span class="comment">// namespace proteus</span></div>
 <div class="line"><a id="l00050" name="l00050"></a><span class="lineno">   50</span> </div>
 <div class="line"><a id="l00051" name="l00051"></a><span class="lineno">   51</span><span class="preprocessor">#endif</span></div>
+<div class="ttc" id="aCompilerInterfaceHost_8cpp_html_affef93b0b8904b118d76664511e21c0f"><div class="ttname"><a href="CompilerInterfaceHost_8cpp.html#affef93b0b8904b118d76664511e21c0f">RCInfoArray</a></div><div class="ttdeci">ArrayRef&lt; RuntimeConstantInfo * &gt; RCInfoArray</div><div class="ttdef"><b>Definition</b> CompilerInterfaceHost.cpp:34</div></div>
 <div class="ttc" id="aCompilerInterfaceRuntimeConstantInfo_8h_html"><div class="ttname"><a href="CompilerInterfaceRuntimeConstantInfo_8h.html">CompilerInterfaceRuntimeConstantInfo.h</a></div></div>
 <div class="ttc" id="aConfig_8h_html"><div class="ttname"><a href="Config_8h.html">Config.h</a></div></div>
 <div class="ttc" id="aCoreLLVM_8h_html"><div class="ttname"><a href="CoreLLVM_8h.html">CoreLLVM.h</a></div></div>
 <div class="ttc" id="aError_8h_html"><div class="ttname"><a href="Error_8h.html">Error.h</a></div></div>
 <div class="ttc" id="aHashing_8h_html"><div class="ttname"><a href="Hashing_8h.html">Hashing.h</a></div></div>
-<div class="ttc" id="aclassproteus_1_1Config_html_a1d9c9567bb3239168d38e4a704534902"><div class="ttname"><a href="classproteus_1_1Config.html#a1d9c9567bb3239168d38e4a704534902">proteus::Config::ProteusDisable</a></div><div class="ttdeci">bool ProteusDisable</div><div class="ttdef"><b>Definition</b> Config.h:389</div></div>
-<div class="ttc" id="aclassproteus_1_1Config_html_a1e3b5bcfcd45b312b931d6b8d2667fd3"><div class="ttname"><a href="classproteus_1_1Config.html#a1e3b5bcfcd45b312b931d6b8d2667fd3">proteus::Config::get</a></div><div class="ttdeci">static Config &amp; get()</div><div class="ttdef"><b>Definition</b> Config.h:382</div></div>
+<div class="ttc" id="aclassproteus_1_1Config_html_a1d9c9567bb3239168d38e4a704534902"><div class="ttname"><a href="classproteus_1_1Config.html#a1d9c9567bb3239168d38e4a704534902">proteus::Config::ProteusDisable</a></div><div class="ttdeci">bool ProteusDisable</div><div class="ttdef"><b>Definition</b> Config.h:393</div></div>
+<div class="ttc" id="aclassproteus_1_1Config_html_a1e3b5bcfcd45b312b931d6b8d2667fd3"><div class="ttname"><a href="classproteus_1_1Config.html#a1e3b5bcfcd45b312b931d6b8d2667fd3">proteus::Config::get</a></div><div class="ttdeci">static Config &amp; get()</div><div class="ttdef"><b>Definition</b> Config.h:386</div></div>
 <div class="ttc" id="aclassproteus_1_1JitEngine_html"><div class="ttname"><a href="classproteus_1_1JitEngine.html">proteus::JitEngine</a></div><div class="ttdef"><b>Definition</b> JitEngine.h:32</div></div>
 <div class="ttc" id="aclassproteus_1_1JitEngine_html_a099660d97f27dcf3c05f82f069dcb90a"><div class="ttname"><a href="classproteus_1_1JitEngine.html#a099660d97f27dcf3c05f82f069dcb90a">proteus::JitEngine::JitEngine</a></div><div class="ttdeci">JitEngine()</div><div class="ttdef"><b>Definition</b> JitEngine.cpp:26</div></div>
 <div class="ttc" id="aclassproteus_1_1JitEngine_html_a176211cf36dd12adc0f38296c2faf603"><div class="ttname"><a href="classproteus_1_1JitEngine.html#a176211cf36dd12adc0f38296c2faf603">proteus::JitEngine::isProteusDisabled</a></div><div class="ttdeci">bool isProteusDisabled()</div><div class="ttdef"><b>Definition</b> JitEngine.h:35</div></div>

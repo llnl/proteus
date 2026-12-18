@@ -85,7 +85,8 @@ var searchBox = new SearchBox("searchBox", "search/",'.html');
       <li><a href="#index_l"><span>l</span></a></li>
       <li><a href="#index_p"><span>p</span></a></li>
       <li><a href="#index_r"><span>r</span></a></li>
-      <li class="current"><a href="#index_s"><span>s</span></a></li>
+      <li><a href="#index_s"><span>s</span></a></li>
+      <li class="current"><a href="#index_t"><span>t</span></a></li>
     </ul>
   </div>
 </div><!-- top -->
@@ -121,10 +122,10 @@ var searchBox = new SearchBox("searchBox", "search/",'.html');
 <li>__proteus_create_runtime_constant_info_object()&#160;:&#160;<a class="el" href="CompilerInterfaceRuntimeConstantInfo_8cpp.html#a17998489eec305bf5866733baa76013a">CompilerInterfaceRuntimeConstantInfo.cpp</a></li>
 <li>__proteus_create_runtime_constant_info_scalar()&#160;:&#160;<a class="el" href="CompilerInterfaceRuntimeConstantInfo_8cpp.html#aaadc46d221d1eeee5a0d007cb07ed4fb">CompilerInterfaceRuntimeConstantInfo.cpp</a></li>
 <li>__proteus_cudart_builtins_init()&#160;:&#160;<a class="el" href="ProteusCUDARuntimeBuiltins_8cpp.html#aafdac8ef9d4c7765c38c1408144f6c06">ProteusCUDARuntimeBuiltins.cpp</a></li>
-<li>__proteus_disable_device()&#160;:&#160;<a class="el" href="CompilerInterfaceDevice_8cpp.html#a6c0e76543ea38b763e1317393eb924e2">CompilerInterfaceDevice.cpp</a>, <a class="el" href="Init_8cpp.html#a6c0e76543ea38b763e1317393eb924e2">Init.cpp</a></li>
-<li>__proteus_disable_host()&#160;:&#160;<a class="el" href="Init_8cpp.html#a085a0866a80d9ae3cc25dfacc1f5a402">Init.cpp</a></li>
+<li>__proteus_disable_device()&#160;:&#160;<a class="el" href="Init_8cpp.html#a6c0e76543ea38b763e1317393eb924e2">Init.cpp</a>, <a class="el" href="CompilerInterfaceDevice_8cpp.html#a6c0e76543ea38b763e1317393eb924e2">CompilerInterfaceDevice.cpp</a></li>
+<li>__proteus_disable_host()&#160;:&#160;<a class="el" href="CompilerInterfaceHost_8cpp.html#a085a0866a80d9ae3cc25dfacc1f5a402">CompilerInterfaceHost.cpp</a>, <a class="el" href="Init_8cpp.html#a085a0866a80d9ae3cc25dfacc1f5a402">Init.cpp</a></li>
 <li>__proteus_enable_device()&#160;:&#160;<a class="el" href="CompilerInterfaceDevice_8cpp.html#a5e131d51d56e5f9570f23be4cd9a9f1f">CompilerInterfaceDevice.cpp</a>, <a class="el" href="Init_8cpp.html#a5e131d51d56e5f9570f23be4cd9a9f1f">Init.cpp</a></li>
-<li>__proteus_enable_host()&#160;:&#160;<a class="el" href="Init_8cpp.html#a8c2adbe070a3494bbb830cf0ca859287">Init.cpp</a></li>
+<li>__proteus_enable_host()&#160;:&#160;<a class="el" href="CompilerInterfaceHost_8cpp.html#a8c2adbe070a3494bbb830cf0ca859287">CompilerInterfaceHost.cpp</a>, <a class="el" href="Init_8cpp.html#a8c2adbe070a3494bbb830cf0ca859287">Init.cpp</a></li>
 <li>__proteus_launch_kernel()&#160;:&#160;<a class="el" href="CompilerInterfaceDevice_8h.html#aa3766d9a57d67c627828d0c5525e28fe">CompilerInterfaceDevice.h</a>, <a class="el" href="CompilerInterfaceDevice_8cpp.html#aa3766d9a57d67c627828d0c5525e28fe">CompilerInterfaceDevice.cpp</a></li>
 <li>__proteus_launch_kernel_internal()&#160;:&#160;<a class="el" href="CompilerInterfaceDeviceInternal_8h.html#ae5a482e14e8e05bfa939c37932d73bf5">CompilerInterfaceDeviceInternal.h</a></li>
 <li>__proteus_take_address()&#160;:&#160;<a class="el" href="JitInterface_8h.html#adf8ff022cfb30fe5aad8b5b0971a3926">JitInterface.h</a></li>
@@ -133,6 +134,7 @@ var searchBox = new SearchBox("searchBox", "search/",'.html');
 
 <h3><a id="index_a" name="index_a"></a>- a -</h3><ul>
 <li>appendDeviceCallsiteRuntimeConstant()&#160;:&#160;<a class="el" href="CompilerInterfaceDevice_8cpp.html#a92f26bddaf233670741ff2797b99c136">CompilerInterfaceDevice.cpp</a></li>
+<li>appendHostJitVariable()&#160;:&#160;<a class="el" href="CompilerInterfaceHost_8cpp.html#a8a72db9af18b176c8193bdb429abeb28">CompilerInterfaceHost.cpp</a></li>
 </ul>
 
 
@@ -188,7 +190,12 @@ var searchBox = new SearchBox("searchBox", "search/",'.html');
 <h3><a id="index_s" name="index_s"></a>- s -</h3><ul>
 <li>saveToFile()&#160;:&#160;<a class="el" href="Utils_8h.html#aad836bb60b0313638375c253df9ddb2d">Utils.h</a></li>
 <li>saveToFileAtomic()&#160;:&#160;<a class="el" href="Utils_8h.html#a02cc5fbac3478c8ede2d3ba384dd8c61">Utils.h</a></li>
-<li>switch()&#160;:&#160;<a class="el" href="CompilerInterfaceDevice_8cpp.html#af51c07e134b06f6d3010b7210a464615">CompilerInterfaceDevice.cpp</a></li>
+<li>switch()&#160;:&#160;<a class="el" href="CompilerInterfaceDevice_8cpp.html#af51c07e134b06f6d3010b7210a464615">CompilerInterfaceDevice.cpp</a>, <a class="el" href="CompilerInterfaceHost_8cpp.html#af51c07e134b06f6d3010b7210a464615">CompilerInterfaceHost.cpp</a></li>
+</ul>
+
+
+<h3><a id="index_t" name="index_t"></a>- t -</h3><ul>
+<li>TIMESCOPE()&#160;:&#160;<a class="el" href="CompilerInterfaceHost_8cpp.html#a8da92befdb3695bb4734e8afe7a07e02">CompilerInterfaceHost.cpp</a></li>
 </ul>
 </div><!-- contents -->
 <!-- start footer part -->

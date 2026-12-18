@@ -1,7 +1,7 @@
 var searchData=
 [
-  ['rcinfoarray_0',['RCInfoArray',['../structproteus_1_1RegisterFunctionInfo.html#a870f2e074f67d78f41324bc91efda13f',1,'proteus::RegisterFunctionInfo']]],
-  ['rcinfoarrayptr_1',['rcinfoarrayptr',['../CompilerInterfaceDevice_8cpp.html#aa0128f8e65a37d3e2d9f0a117fb59ed7',1,'RCInfoArrayPtr:&#160;CompilerInterfaceDevice.cpp'],['../CompilerInterfaceHost_8cpp.html#a3513b2fac4867e42d3821f1995403210',1,'RCInfoArrayPtr:&#160;CompilerInterfaceHost.cpp']]],
+  ['rcinfoarray_0',['rcinfoarray',['../structproteus_1_1RegisterFunctionInfo.html#a870f2e074f67d78f41324bc91efda13f',1,'proteus::RegisterFunctionInfo::RCInfoArray'],['../CompilerInterfaceHost_8cpp.html#affef93b0b8904b118d76664511e21c0f',1,'RCInfoArray:&#160;CompilerInterfaceHost.cpp']]],
+  ['rcinfoarrayptr_1',['rcinfoarrayptr',['../CompilerInterfaceHost_8cpp.html#a3513b2fac4867e42d3821f1995403210',1,'RCInfoArrayPtr:&#160;CompilerInterfaceHost.cpp'],['../CompilerInterfaceDevice_8cpp.html#aa0128f8e65a37d3e2d9f0a117fb59ed7',1,'RCInfoArrayPtr:&#160;CompilerInterfaceDevice.cpp']]],
   ['registeredlinkedbinaries_2',['RegisteredLinkedBinaries',['../classproteus_1_1JitEngineInfoRegistry.html#a85e03315f6b2a1f5c8895fd9bec6dc4a',1,'proteus::JitEngineInfoRegistry']]],
   ['registerfatbinaryname_3',['RegisterFatBinaryName',['../Helpers_8h.html#add670ce8076b3a2900d4abab1850d7c0',1,'Helpers.h']]],
   ['registerfunctionname_4',['RegisterFunctionName',['../Helpers_8h.html#ac25b0461f65ecdfd88731decbbb00f8f',1,'Helpers.h']]],

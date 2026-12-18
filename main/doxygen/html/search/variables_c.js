@@ -16,5 +16,5 @@ var searchData=
   ['longdoubleval_13',['LongDoubleVal',['../unionproteus_1_1RuntimeConstantValue.html#ae1660ec52ccf21fbb768308ffcd35891',1,'proteus::RuntimeConstantValue']]],
   ['loweredmodule_14',['LoweredModule',['../structproteus_1_1MLIRCodeBuilder_1_1Impl.html#ae96f70b904fea5380cd3f99e8b93213e',1,'proteus::MLIRCodeBuilder::Impl']]],
   ['loweredtollvm_15',['LoweredToLLVM',['../structproteus_1_1MLIRCodeBuilder_1_1Impl.html#a861be701d9cd205733f60f373bdc71fa',1,'proteus::MLIRCodeBuilder::Impl']]],
-  ['lr_16',['LR',['../CompilerInterfaceDevice_8cpp.html#ae64ead2c1d62e427ef4bc9fb1015f01a',1,'CompilerInterfaceDevice.cpp']]]
+  ['lr_16',['lr',['../CompilerInterfaceDevice_8cpp.html#ae64ead2c1d62e427ef4bc9fb1015f01a',1,'LR:&#160;CompilerInterfaceDevice.cpp'],['../CompilerInterfaceHost_8cpp.html#ae64ead2c1d62e427ef4bc9fb1015f01a',1,'LR:&#160;CompilerInterfaceHost.cpp']]]
 ];
