@@ -551,6 +551,10 @@ private:
     findFunctionsWithU64Metadata(M, "proteus.wrapper_call",
                                  FunctorOperatorMethods);
     uint32_t NextCallsiteIndex = 0;
+    // This walk only adds Proteus metadata; it does not change instructions or
+    // memory effects. Share function-local AA and MemorySSA across all functor
+    // operators and callsites.
+    auto ClobberOracle = std::make_shared<MemorySSAClobberOracle>();
     // Iterate through user-registered functors wrapping lambdas and analyze
     // their callsites.
     for (auto &[FunctorOperator, FunctorId] : FunctorOperatorMethods) {
@@ -582,25 +586,34 @@ private:
         }
       }
 
-      DenseMap<CallBase *, LambdaKernelArgAnalysis> CallBaseToArgOffset;
+      auto optionalMeta =
+          getU64Metadata(FunctorOperator, "proteus.functor_size");
+      if (!optionalMeta)
+        reportFatalError("Internal Proteus Error: Missing metadata on functor "
+                         "size.  Please report this bug.");
+      DenseMap<CallBase *, LambdaKernelArgAnalysisList> CallBaseToArgOffset;
       // If capture offset analysis fails, the manifest entries above still
       // register the kernels for the unspecialized JIT path.
-      if (!analyzeLambdaUses(M, CallBaseToArgOffset, CBToAnalyze))
+      if (!analyzeLambdaUses(M, CallBaseToArgOffset, CBToAnalyze, *optionalMeta,
+                             ClobberOracle))
         continue;
 
       for (CallBase *CB : CBToAnalyze) {
         auto It = CallBaseToArgOffset.find(CB);
-        if (It == CallBaseToArgOffset.end() || !It->second.KernelFunction)
+        if (It == CallBaseToArgOffset.end() || It->second.empty())
           reportFatalError("Missing lambda kernel-arg analysis result");
 
         uint32_t CallsiteIndex = NextCallsiteIndex++;
         setLambdaCallsiteMetadata(*CB, FunctorId, CallsiteIndex);
-        MarkKernel(It->second.KernelFunction);
-        auto &Records = KernelManifest[It->second.KernelFunction->getName()];
-        Records.push_back(LambdaManifestRecord{
-            FunctorId, CallsiteIndex, It->second.KernelArgIndex,
-            It->second.Offset,
-            It->second.ChangedRCLayout.value_or(RuntimeConstantType::NONE)});
+        for (const auto &Info : It->second) {
+          if (!Info.KernelFunction)
+            reportFatalError("Missing lambda kernel-arg target");
+          MarkKernel(Info.KernelFunction);
+          auto &Records = KernelManifest[Info.KernelFunction->getName()];
+          Records.push_back(LambdaManifestRecord{
+              FunctorId, CallsiteIndex, Info.KernelArgIndex, Info.Offset,
+              Info.ChangedRCLayout.value_or(RuntimeConstantType::NONE)});
+        }
       }
     }
 
@@ -720,13 +733,14 @@ private:
   /// clang-format off
   /// instrumentLambdaLaunchCallsites creates function calls that ultimately
   /// populate the runtime LambdaRegistry using information from the lambda
-  /// manifests.  However, it does so indirectly in the following way: (1) Look
-  /// at every host stub in the StubToKernelMap.  If the stub's (key in map)
-  /// kernel (value in map)
-  ///     contains lambda calls (as indicated by the lambda manifests) identify
-  ///     the kernel launch site within the IR of the stub
+  /// manifests.  However, it does so indirectly in the following way:
+  /// (1) Look at every host stub in the StubToKernelMap.  If the stub's (key in
+  /// map)
+  ///     kernel (value in map) contains lambda calls (as indicated by the
+  ///     lambda
+  //      manifests) identify the kernel launch site within the IR of the stub
   /// (2) Begin building IR for a registration function for that GPU kernel.
-  /// This registration function dynamically
+  ///     This registration function dynamically
   ///     loads runtime constants from the kernel blob (the void** args passed
   ///     to the launch function). (a) Inject the
   ///     __proteus_begin_device_lambda_launch function call, which tells the
@@ -741,7 +755,7 @@ private:
   ///         materializeDeviceLambdaValuePtr.
   ///     (c) Inject __proteus_finalize_device_lambda_launch to finalize
   /// (3) Populate LambdaRegistrationHelpers with a pointer to the new
-  /// registration function. The LambdaRegistry holds
+  ///     registration function. The LambdaRegistry holds
   ///     this pointer to the registration function, keyed on the kernel
   ///     address, and calls it during the runtime before lambda specialization
   ///     occurs.

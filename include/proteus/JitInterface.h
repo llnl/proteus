@@ -102,16 +102,40 @@ template <class Lambda> constexpr std::uint64_t functor_id() {
   return fnv1a64(__PRETTY_FUNCTION__); // includes Lambda + Ctr in the text
 }
 
+// Test operator() directly: is_invocable also accepts the function-pointer
+// conversion of a captureless mutable lambda. Checking at invocation supports
+// generic lambdas, whose argument types are not known at registration.
+template <class F, class Enable, class... Args>
+struct has_const_call : std::false_type {};
+
+template <class F, class... Args>
+struct has_const_call<F,
+                      std::void_t<decltype(std::declval<const F &>().operator()(
+                          std::declval<Args>()...))>,
+                      Args...> : std::true_type {};
+
 template <uint64_t FunctorID, typename Lambda> struct LambdaFunctorWrapper {
   using LambdaType = Lambda;
   static constexpr std::uint64_t functor_id = FunctorID;
   LambdaType lambda;
 
+  // The second annotation payload is the closure's byte size, folded to a
+  // constant by the compiler frontend at template instantiation -- host and
+  // device compilations each record their own target's value. The kernel-arg
+  // analysis uses it as the tracked entity's extent; unlike types in the IR,
+  // it cannot be erased by optimization.
   template <typename... Args>
   PROTEUS_HOST_DEVICE __attribute__((annotate("jit")))
-  __attribute__((annotate("proteus.wrapper_call", functor_id))) decltype(auto)
+  __attribute__((annotate("proteus.wrapper_call", functor_id,
+                          sizeof(LambdaType)))) decltype(auto)
   operator()(Args &&...args) const noexcept {
-    return lambda(std::forward<Args>(args)...);
+    constexpr bool IsConstCallable =
+        has_const_call<LambdaType, void, Args &&...>::value;
+    static_assert(IsConstCallable,
+                  "Registered lambda must be callable as const; "
+                  "mutable lambdas are unsupported");
+    if constexpr (IsConstCallable)
+      return lambda(std::forward<Args>(args)...);
   }
 };
 
