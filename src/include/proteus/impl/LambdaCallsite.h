@@ -6,6 +6,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
@@ -33,6 +34,17 @@ using LambdaCallsiteRuntimeConstantsMap =
 
 inline constexpr char LambdaCallsiteMetadataName[] = "proteus.lambda_callsite";
 inline constexpr char LambdaSchemaMetadataName[] = "proteus.lambda_schema";
+
+// A hidden return buffer can precede the closure pointer.
+inline Argument *getLambdaThisArg(Function &CallOp) {
+  if (CallOp.arg_empty())
+    return nullptr;
+  unsigned Index = CallOp.getArg(0)->hasStructRetAttr() ? 1 : 0;
+  if (Index >= CallOp.arg_size())
+    return nullptr;
+  Argument *This = CallOp.getArg(Index);
+  return This->getType()->isPointerTy() ? This : nullptr;
+}
 
 inline void setLambdaCallsiteMetadata(CallBase &CB, uint64_t LambdaID,
                                       uint32_t CallsiteIndex) {

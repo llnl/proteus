@@ -2,6 +2,7 @@
 
 #include "Helpers.h"
 #include "Types.h"
+#include "ValueTracer.h"
 
 #include "proteus/Error.h"
 #include "proteus/impl/RuntimeConstantTypeHelpers.h"
@@ -112,41 +113,16 @@ inline static Value *stripAllCasts(Value *V) {
   return V;
 };
 
-static Argument *tryFindArgFromLoad(Value *V) {
-  auto *LI = dyn_cast<LoadInst>(V);
-  if (!LI)
-    return nullptr;
-
-  StoreInst *SingleStore = nullptr;
-  Value *LoadSource = LI->getPointerOperand();
-  for (auto *U : LoadSource->users()) {
-    auto *SI = dyn_cast<StoreInst>(U);
-    if (!SI || SI->getPointerOperand() != LoadSource)
-      continue;
-
-    if (SingleStore != nullptr)
-      reportFatalError("Expected single store");
-
-    SingleStore = SI;
-  }
-
-  Value *Val = stripAllCasts(SingleStore->getValueOperand());
-  if (auto *Arg = dyn_cast<Argument>(Val))
-    return Arg;
-
-  return tryFindArgFromLoad(Val);
-}
-
-/// If V ultimately came from a store of an argument into an alloca or
-/// addrspacecast, return that argument, otherwise return nullptr.
-static Argument *getOriginatingArgument(Value *V,
-                                        const Instruction *AnnotCall) {
-
+static void requireEntryBlock(const Instruction *AnnotCall) {
   // Pattern rules to identify an originating argument.
   if (AnnotCall->getParent() != &AnnotCall->getFunction()->getEntryBlock())
     reportFatalError(
         "Expected instrumentation annotation to be in the entry basic block");
+}
 
+/// If the object V was initialized by a memcpy from an argument before the
+/// annotation call, return that argument.
+static Argument *findMemcpySourceArg(Value *V, const Instruction *AnnotCall) {
   const BasicBlock &EntryBB = AnnotCall->getFunction()->getEntryBlock();
   // AMDGPU IR may pass by-value objects to jit_object through an addrspacecast
   // of the private alloca. Normalize both destinations before matching the
@@ -164,14 +140,67 @@ static Argument *getOriginatingArgument(Value *V,
     }
   }
 
-  if (auto *Arg = dyn_cast<Argument>(V)) {
-    return Arg;
-  }
+  return nullptr;
+}
 
-  // Find the argument by walking a load of a stack slot, which is the typical
-  // O0 code generation. An alternative would be to run mem2reg on a clone of
-  // the function to avoid affecting the original module.
-  return tryFindArgFromLoad(V);
+/// Trace V, an operand of the annotation call CB, to an argument of the
+/// enclosing function. On failure, report a diagnostic and return null.
+static Argument *traceToArgument(CallBase &CB, StringRef Annotation,
+                                 StringRef What, Value *V) {
+  if (Argument *Arg = findMemcpySourceArg(V, &CB))
+    return Arg;
+
+  auto ExpectedOrigin = traceOrigin(V, TraceContext{*CB.getFunction()});
+  if (!ExpectedOrigin) {
+    reportAnnotationError(CB, Annotation,
+                          "cannot trace " + What +
+                              " to an argument of the enclosing function: " +
+                              toString(ExpectedOrigin.takeError()));
+    return nullptr;
+  }
+  if (ExpectedOrigin->Kind != Origin::Arg) {
+    reportAnnotationError(CB, Annotation,
+                          What +
+                              " must be an argument of the enclosing function");
+    return nullptr;
+  }
+  return ExpectedOrigin->ArgValue;
+}
+
+// Only kernels have launch arguments from which to read device annotations.
+static void reportUnsupportedDeviceFunction(CallBase &CB, StringRef Annotation,
+                                            Value *V) {
+  Function &F = *CB.getFunction();
+  Argument *Closure = getLambdaClosureArg(F);
+  auto ExpectedOrigin = traceOrigin(V, TraceContext{F, Closure});
+  std::string Reason;
+  if (ExpectedOrigin && ExpectedOrigin->Kind == Origin::ClosureField) {
+    Reason = "the value is a capture of a device lambda, which is not "
+             "supported here; remove the annotation";
+    if (Annotation == "proteus::jit_arg")
+      Reason += " and mark the capture with proteus::jit_variable in the "
+                "capture list of a registered lambda instead";
+  } else if (ExpectedOrigin && ExpectedOrigin->Kind == Origin::Arg && Closure) {
+    Reason = "the value is a parameter of a device lambda's operator(), which "
+             "no kernel argument holds; remove the annotation";
+  } else {
+    if (!ExpectedOrigin)
+      consumeError(ExpectedOrigin.takeError());
+    Reason = "annotations are supported only in kernels and host functions, "
+             "not in other device functions; remove the annotation";
+  }
+  reportAnnotationError(CB, Annotation, Reason);
+}
+
+/// Annotations are accepted in kernels (device compilation) and in host
+/// functions (host compilation). Returns false, after reporting, for any
+/// other function.
+static bool checkAnnotationContext(Module &M, CallBase &CB,
+                                   StringRef Annotation, Value *V) {
+  if (!isDeviceCompilation(M) || isDeviceKernel(CB.getFunction()))
+    return true;
+  reportUnsupportedDeviceFunction(CB, Annotation, V);
+  return false;
 }
 
 static SmallPtrSet<Argument *, 16>
@@ -311,12 +340,6 @@ createVectorRuntimeConstantInfo(RuntimeConstantType RCType,
   RuntimeConstantInfo RCI{RCType, static_cast<int32_t>(Arg->getArgNo()),
                           NumElts, EltRCType};
   return RCI;
-}
-
-static bool isLambdaFunction(const Function &F) {
-  std::string DemangledName = demangle(F.getName().str());
-  return StringRef{DemangledName}.contains("'lambda") &&
-         StringRef{DemangledName}.contains(")::operator()");
 }
 
 static bool isLambdaFunctorWrapperOperator(const Function &F) {
@@ -822,11 +845,12 @@ void AnnotationHandler::parseJitArgAnnotations(
       assert(CB->arg_size() == 1 && "Expected single argument");
       auto *V = CB->getArgOperand(0);
 
-      Argument *Arg = getOriginatingArgument(V, CB);
+      if (!checkAnnotationContext(M, *CB, "proteus::jit_arg", V))
+        continue;
+      requireEntryBlock(CB);
+      Argument *Arg = traceToArgument(*CB, "proteus::jit_arg", "the value", V);
       if (!Arg)
-        reportFatalError(
-            "Expected non-null argument. Possible cause: proteus::jit_arg "
-            "argument is not an argument of the enclosing function.");
+        continue;
 
       auto &ConstantArgs = RCInfoMap[JitFunction];
       RuntimeConstantType RCType =
@@ -880,11 +904,13 @@ void AnnotationHandler::parseJitArrayAnnotations(
       auto *Size = CB->getArgOperand(1);
       auto *Elt = CB->getArgOperand(2);
 
-      Argument *Arg = getOriginatingArgument(V, CB);
+      if (!checkAnnotationContext(M, *CB, "proteus::jit_array", V))
+        continue;
+      requireEntryBlock(CB);
+      Argument *Arg =
+          traceToArgument(*CB, "proteus::jit_array", "the array pointer", V);
       if (!Arg)
-        reportFatalError(
-            "Expected non-null argument. Possible cause: proteus::jit_array "
-            "argument is not an argument of the enclosing function.");
+        continue;
 
       auto &ConstantArgs = RCInfoMap[JitFunction];
       RuntimeConstantType RCType = RuntimeConstantType::ARRAY;
@@ -903,9 +929,10 @@ void AnnotationHandler::parseJitArrayAnnotations(
                            std::to_string(Arg->getArgNo()));
       } else {
         // Find NumElts corresponding to a runtime constant argument.
-        Argument *NumEltsArg = getOriginatingArgument(Size, CB);
+        Argument *NumEltsArg = traceToArgument(*CB, "proteus::jit_array",
+                                               "the element count", Size);
         if (!NumEltsArg)
-          reportFatalError("Expected non-null argument for size");
+          continue;
 
         RuntimeConstantType NumEltsType =
             convertTypeToRuntimeConstantType(NumEltsArg->getType());
@@ -957,7 +984,19 @@ void AnnotationHandler::parseJitObjectAnnotations(
       auto *Ptr = CB->getArgOperand(0);
       auto *SizeV = CB->getArgOperand(1);
 
-      Argument *Arg = getOriginatingArgument(Ptr, CB);
+      if (!checkAnnotationContext(M, *CB, "proteus::jit_object", Ptr))
+        continue;
+      requireEntryBlock(CB);
+      // An object in a local stack slot is a by-value object: it was either
+      // copied from a by-value argument, or reassembled from coerced
+      // arguments (matched below).
+      Argument *Arg = findMemcpySourceArg(Ptr, CB);
+      if (!Arg && !isa<AllocaInst>(stripAllCasts(Ptr))) {
+        Arg = traceToArgument(*CB, "proteus::jit_object", "the object pointer",
+                              Ptr);
+        if (!Arg)
+          continue;
+      }
       if (Arg) {
         // Found originating pointer argument, so create runtime constant info
         // for the object.

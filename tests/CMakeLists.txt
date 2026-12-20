@@ -83,4 +83,5 @@ if(PROTEUS_ENABLE_HIP OR PROTEUS_ENABLE_CUDA)
     add_subdirectory(gpu)
 endif()
 
+add_subdirectory(annotations)
 add_subdirectory(frontend)
