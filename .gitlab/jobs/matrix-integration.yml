@@ -40,6 +40,8 @@
         MATRIX_CI_LANE: "1"
       - PROTEUS_CI_INTEGRATION_TEST: "mpi-shared-cache"
         MATRIX_CI_LANE: "0"
+      - PROTEUS_CI_INTEGRATION_TEST: "mfem-raja"
+        MATRIX_CI_LANE: "1"
 
 test-integration-matrix:
   extends: [.base-job, .variants]
