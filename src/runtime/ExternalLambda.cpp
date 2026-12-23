@@ -159,6 +159,13 @@ compileReplay(const ExternalLambdaReplay &Replay, TargetModelType Target,
       Request.RemappedSources.push_back(KV);
     auto Artifact = Compiler->compile(Request);
     if (!Validate) {
+      // Replay uses the AOT kernel registration and does not consume global
+      // annotations. Drop them before serialization: some HIP Clang versions
+      // emit mixed address spaces for annotation arguments, producing an array
+      // with inconsistent element types that the bitcode reader rejects.
+      if (auto *Annotations =
+              Artifact.Mod->getNamedGlobal("llvm.global.annotations"))
+        Annotations->eraseFromParent();
       llvm::SmallVector<char> Buffer;
       llvm::raw_svector_ostream OS(Buffer);
       llvm::WriteBitcodeToFile(*Artifact.Mod, OS);

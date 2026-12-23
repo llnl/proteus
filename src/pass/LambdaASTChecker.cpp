@@ -391,12 +391,73 @@ ParameterEffects getParameterEffects(const clang::FunctionDecl *Function,
   return Effects;
 }
 
+// Launchers commonly erase a body object's type into a void* argument array.
+// Follow local initializers so an opaque call cannot hide registered storage
+// behind that array (or a local alias of it).
+bool containsRegisteredStorage(
+    clang::QualType Type, llvm::DenseSet<const clang::CXXRecordDecl *> &Seen) {
+  Type = Type.getNonReferenceType();
+  if (const auto *Array = llvm::dyn_cast<clang::ArrayType>(Type.getTypePtr()))
+    return containsRegisteredStorage(Array->getElementType(), Seen);
+  const auto *Record = getCanonicalRecord(Type);
+  if (!Record || !Seen.insert(Record).second)
+    return false;
+  if (isLambdaFunctorWrapper(Record))
+    return true;
+  Record = Record->getDefinition();
+  if (!Record)
+    return false;
+  for (const auto *Field : Record->fields())
+    if (containsRegisteredStorage(Field->getType(), Seen))
+      return true;
+  for (const auto &Base : Record->bases())
+    if (containsRegisteredStorage(Base.getType(), Seen))
+      return true;
+  return false;
+}
+
+bool referencesErasedRegisteredStorage(
+    const clang::Expr *Expr, llvm::DenseSet<const clang::VarDecl *> &Seen) {
+  Expr = ignoreTransparentExprs(Expr);
+  if (!Expr)
+    return false;
+  if (const auto *Address = llvm::dyn_cast<clang::UnaryOperator>(Expr);
+      Address && Address->getOpcode() == clang::UO_AddrOf) {
+    llvm::DenseSet<const clang::CXXRecordDecl *> Records;
+    if (containsRegisteredStorage(Address->getSubExpr()->getType(), Records))
+      return true;
+  }
+  if (const auto *Variable = getDirectReferencedVariable(Expr);
+      Variable && Seen.insert(Variable->getCanonicalDecl()).second &&
+      Variable->hasInit())
+    return referencesErasedRegisteredStorage(Variable->getInit(), Seen);
+  // Do not inspect the implementation of calls that produce an argument.
+  if (llvm::isa<clang::CallExpr>(Expr))
+    return false;
+  for (const auto *Child : Expr->children())
+    if (const auto *ChildExpr = llvm::dyn_cast_or_null<clang::Expr>(Child);
+        ChildExpr && referencesErasedRegisteredStorage(ChildExpr, Seen))
+      return true;
+  return false;
+}
+
+bool isDeviceRuntimeLaunch(const clang::FunctionDecl *Function) {
+  if (!Function ||
+      !Function->getDeclContext()->getRedeclContext()->isTranslationUnit() ||
+      !Function->getIdentifier())
+    return false;
+  const auto Name = Function->getIdentifier()->getName();
+  return Name == "hipLaunchKernel" || Name == "hipLaunchKernel_spt" ||
+         Name == "cudaLaunchKernel" || Name == "cudaLaunchKernel_ptsz";
+}
+
 enum class StorageHazard : unsigned {
   MultipleCallWrites,
   TypeErasedSlot,
   EscapedSlot,
   MergedSlot,
   AmbiguousField,
+  OpaqueCall,
 };
 
 class FunctionStorageHazardVisitor
@@ -405,10 +466,11 @@ public:
   FunctionStorageHazardVisitor(clang::DiagnosticsEngine &Diagnostics,
                                unsigned MultipleCallWrites,
                                unsigned TypeErasedSlot, unsigned EscapedSlot,
+                               unsigned OpaqueCall,
                                llvm::DenseSet<uint64_t> &Reported)
       : Diagnostics(Diagnostics), MultipleCallWrites(MultipleCallWrites),
         TypeErasedSlot(TypeErasedSlot), EscapedSlot(EscapedSlot),
-        Reported(Reported) {}
+        OpaqueCall(OpaqueCall), Reported(Reported) {}
 
   bool VisitCXXReinterpretCastExpr(clang::CXXReinterpretCastExpr *Cast) {
     if (isPointerToLambdaFunctorWrapper(Cast->getType(), 2))
@@ -419,6 +481,28 @@ public:
 
   bool VisitCallExpr(clang::CallExpr *Call) {
     const clang::FunctionDecl *Callee = Call->getDirectCallee();
+    // The AOT pass consumes this marker without executing an opaque call.
+    const bool IsRegistrationMarker =
+        isProteusFunction(Call, "__proteus_take_address");
+    if ((!Callee || (!Callee->hasBody() && !Callee->getBuiltinID())) &&
+        !isDeviceRuntimeLaunch(Callee) &&
+        !IsRegistrationMarker) {
+      for (const auto *Argument : Call->arguments()) {
+        auto Type = Argument->getType().getNonReferenceType();
+        if (!Type->isPointerType())
+          continue;
+        while (Type->isPointerType())
+          Type = Type->getPointeeType();
+        if (!Type->isVoidType())
+          continue;
+        llvm::DenseSet<const clang::VarDecl *> Seen;
+        if (referencesErasedRegisteredStorage(Argument, Seen)) {
+          report(Call->getExprLoc(), Call->getSourceRange(),
+                 StorageHazard::OpaqueCall, OpaqueCall);
+          break;
+        }
+      }
+    }
     if (!Callee)
       return true;
     const unsigned Count = std::min(Call->getNumArgs(), Callee->getNumParams());
@@ -451,6 +535,7 @@ private:
   unsigned MultipleCallWrites;
   unsigned TypeErasedSlot;
   unsigned EscapedSlot;
+  unsigned OpaqueCall;
   llvm::DenseSet<uint64_t> &Reported;
   llvm::DenseMap<const clang::VarDecl *, unsigned> CallWrites;
 };
@@ -726,11 +811,15 @@ public:
         clang::DiagnosticsEngine::Error,
         "registered lambda pointer slot cannot be selected from different "
         "aggregate fields at runtime");
+    const unsigned OpaqueCall = Diagnostics.getCustomDiagID(
+        clang::DiagnosticsEngine::Error,
+        "registered lambda storage cannot be passed to an opaque call whose "
+        "memory effects cannot be checked");
 
     llvm::DenseSet<uint64_t> ReportedStorageHazards;
     for (clang::FunctionDecl *Function : Visitor.Functions) {
       FunctionStorageHazardVisitor StorageVisitor(
-          Diagnostics, MultipleCallWrites, TypeErasedSlot, EscapedSlot,
+          Diagnostics, MultipleCallWrites, TypeErasedSlot, EscapedSlot, OpaqueCall,
           ReportedStorageHazards);
       StorageVisitor.TraverseStmt(Function->getBody());
 
