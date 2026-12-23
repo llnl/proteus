@@ -1,0 +1,3 @@
+[Data, Scale] PROTEUS_HOST_DEVICE(size_t I) {
+  Data[I] = Scale * static_cast<int>(I) + 17;
+}

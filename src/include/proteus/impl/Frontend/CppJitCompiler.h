@@ -30,6 +30,12 @@ struct CppJitCompileRequest {
   const std::vector<std::string> &ExtraArgs;
   const HashT &ModuleHash;
   std::string DeviceArch;
+  // Internal translation-unit replay inputs. Empty for ordinary source strings.
+  std::string SourcePath;
+  std::vector<std::pair<std::string, std::string>> RemappedSources;
+  std::vector<std::string> OriginalCC1Args;
+  std::string WorkingDirectory;
+  bool ValidateOnly = false;
 };
 
 // Transport object returned by the compiler layer before registration.

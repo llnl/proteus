@@ -19,6 +19,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -30,6 +31,10 @@ __proteus_register_lambda_runtime_constant(int32_t Type, int32_t Pos,
 extern "C" void __proteus_take_address(void const *) noexcept;
 extern "C" __attribute__((used)) void
 __proteus_finalize_register(uint64_t Tag) noexcept;
+
+extern "C" void __proteus_register_external_lambda(uint64_t Tag,
+                                                   const char *Filename,
+                                                   const char *Replay);
 
 namespace proteus {
 
@@ -87,6 +92,18 @@ jit_object(T &V, size_t Size = sizeof(T)) noexcept;
 #endif
 
 namespace detail {
+// Syntax-only replay validation hook. Generated validation source supplies the
+// original and replacement lambda expressions in the same lexical scope, so
+// ProteusASTChecker can compare their interfaces. Validation calls must be
+// removed before code generation. This is not the public external_lambda API
+// or a runtime replacement mechanism.
+template <typename Original, typename Replacement>
+__attribute__((error("external lambda validation hook requires syntax-only "
+                     "compilation")))
+Replacement __external_lambda_replacement(const Original &, Replacement Value) {
+  return Value;
+}
+
 // todo: use LLVM hashing?
 constexpr std::uint64_t fnv1a64(const char *s) {
   std::uint64_t h = 14695981039346656037ull;
@@ -152,6 +169,16 @@ register_lambda(L &&lambda) noexcept {
       std::forward<L>(lambda));
   __proteus_take_address(&registered_lambda);
   return registered_lambda;
+}
+
+// The AST frontend fills Replay with a source/configuration snapshot. Users
+// supply only Filename and a direct lambda expression with the fixed interface.
+template <class L>
+[[nodiscard]] inline auto external_lambda(std::string Filename, L &&lambda,
+                                          const char *Replay = nullptr) {
+  __proteus_register_external_lambda(
+      detail::functor_id<std::decay_t<L>>(), Filename.c_str(), Replay);
+  return register_lambda(std::forward<L>(lambda));
 }
 
 template <typename T>

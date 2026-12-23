@@ -8,18 +8,26 @@
 
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
+#include "clang/Lex/Lexer.h"
+#include "clang/Lex/PreprocessorOptions.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/FileSystem.h"
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -60,6 +68,148 @@ const clang::Expr *ignoreCaptureInitWrappers(const clang::Expr *Expr) {
       List && List->getNumInits() == 1)
     return ignoreTransparentExprs(List->getInit(0));
   return Expr;
+}
+
+bool isExternalLambdaReplacement(const clang::CallExpr *Call) {
+  return isProteusFunction(Call,
+                           "proteus::detail::__external_lambda_replacement");
+}
+
+// Replay validation retains both expressions in the same lexical context.
+// Comparing canonical AST types here avoids type-name strings and allows us to
+// distinguish captures of different variables with otherwise identical types.
+// This is an interface check, not a host/device ABI compatibility proof.
+void checkExternalLambdaReplacement(const clang::CallExpr *Call,
+                                    clang::ASTContext &Context) {
+  auto &Diagnostics = Context.getDiagnostics();
+  const unsigned Invalid = Diagnostics.getCustomDiagID(
+      clang::DiagnosticsEngine::Error,
+      "external lambda validation requires two direct lambda expressions");
+  if (Call->getNumArgs() != 2) {
+    Diagnostics.Report(Call->getExprLoc(), Invalid);
+    return;
+  }
+  const auto *Original = llvm::dyn_cast<clang::LambdaExpr>(
+      ignoreTransparentExprs(Call->getArg(0)));
+  const auto *Replacement = llvm::dyn_cast<clang::LambdaExpr>(
+      ignoreTransparentExprs(Call->getArg(1)));
+  if (!Original || !Replacement ||
+      Call->getArg(0)->getType()->getAsCXXRecordDecl() !=
+          Original->getLambdaClass() ||
+      Call->getArg(1)->getType()->getAsCXXRecordDecl() !=
+          Replacement->getLambdaClass()) {
+    Diagnostics.Report(Call->getExprLoc(), Invalid);
+    return;
+  }
+
+  const unsigned Mismatch = Diagnostics.getCustomDiagID(
+      clang::DiagnosticsEngine::Error,
+      "external lambda %0 does not match the original lambda");
+  const unsigned Unsupported = Diagnostics.getCustomDiagID(
+      clang::DiagnosticsEngine::Error,
+      "external lambda validation does not support %0");
+  const unsigned OriginalNote = Diagnostics.getCustomDiagID(
+      clang::DiagnosticsEngine::Note, "original lambda is here");
+  auto Report = [&](unsigned ID, llvm::StringRef What) {
+    Diagnostics.Report(Replacement->getBeginLoc(), ID) << What;
+    Diagnostics.Report(Original->getBeginLoc(), OriginalNote);
+  };
+
+  const auto *OriginalMethod = Original->getCallOperator();
+  const auto *ReplacementMethod = Replacement->getCallOperator();
+  if (Original->isGenericLambda() || Replacement->isGenericLambda() ||
+      OriginalMethod->getType()->isDependentType() ||
+      ReplacementMethod->getType()->isDependentType()) {
+    Report(Unsupported, "generic or dependent lambda signatures");
+    return;
+  }
+
+  if (!Context.hasSameType(OriginalMethod->getType(),
+                           ReplacementMethod->getType()) ||
+      OriginalMethod->isStatic() != ReplacementMethod->isStatic() ||
+      OriginalMethod->isConsteval() != ReplacementMethod->isConsteval() ||
+      OriginalMethod->isExplicitObjectMemberFunction() !=
+          ReplacementMethod->isExplicitObjectMemberFunction()) {
+    // Function types include parameter/return types, variadicness, method
+    // qualifiers (mutable), calling convention, and noexcept in C++17.
+    Report(Mismatch, "signature");
+    return;
+  }
+  if (OriginalMethod->hasAttr<clang::CUDAHostAttr>() !=
+          ReplacementMethod->hasAttr<clang::CUDAHostAttr>() ||
+      OriginalMethod->hasAttr<clang::CUDADeviceAttr>() !=
+          ReplacementMethod->hasAttr<clang::CUDADeviceAttr>()) {
+    Report(Mismatch, "host/device attributes");
+    return;
+  }
+  if (Original->getCaptureDefault() != Replacement->getCaptureDefault()) {
+    Report(Mismatch, "capture default");
+    return;
+  }
+  if (Original->capture_size() != Replacement->capture_size()) {
+    Report(Mismatch, "capture count");
+    return;
+  }
+
+  // Clang emits closure fields in capture order, including init-captures.
+  // getCaptureFields() omits init-captures, so use the ordered fields directly.
+  const auto *OriginalClass = Original->getLambdaClass();
+  const auto *ReplacementClass = Replacement->getLambdaClass();
+  if (std::distance(OriginalClass->field_begin(), OriginalClass->field_end()) !=
+          Original->capture_size() ||
+      std::distance(ReplacementClass->field_begin(),
+                    ReplacementClass->field_end()) !=
+          Replacement->capture_size()) {
+    Report(Unsupported, "closures without one field per capture");
+    return;
+  }
+  auto OriginalField = OriginalClass->field_begin();
+  auto ReplacementField = ReplacementClass->field_begin();
+  auto OriginalInit = Original->capture_init_begin();
+  auto ReplacementInit = Replacement->capture_init_begin();
+  for (unsigned I = 0; I < Original->capture_size(); ++I, ++OriginalField,
+                ++ReplacementField, ++OriginalInit, ++ReplacementInit) {
+    const auto &A = Original->capture_begin()[I];
+    const auto &B = Replacement->capture_begin()[I];
+    const std::string Slot = "capture " + std::to_string(I + 1);
+    if (A.capturesVLAType() || B.capturesVLAType() || A.isPackExpansion() ||
+        B.isPackExpansion()) {
+      Report(Unsupported, "VLA or pack captures");
+      return;
+    }
+    if (A.getCaptureKind() != B.getCaptureKind() ||
+        A.isImplicit() != B.isImplicit()) {
+      Report(Mismatch, Slot + " mode");
+      return;
+    }
+    if (!Context.hasSameType((*OriginalField)->getType(),
+                             (*ReplacementField)->getType())) {
+      Report(Mismatch, Slot + " type");
+      return;
+    }
+    if (!A.capturesVariable())
+      continue; // this / *this: kind and field type were checked above.
+    const auto *AVar = A.getCapturedVar();
+    const auto *BVar = B.getCapturedVar();
+    if (AVar->getName() != BVar->getName() ||
+        AVar->isInitCapture() != BVar->isInitCapture() ||
+        (!AVar->isInitCapture() &&
+         AVar->getCanonicalDecl() != BVar->getCanonicalDecl())) {
+      Report(Mismatch, Slot + " binding/order");
+      return;
+    }
+    if (AVar->isInitCapture()) {
+      // Initializers establish the captured values in the AOT executable.
+      // A replacement such as [P = Y] cannot consume the old [P = X] closure.
+      llvm::FoldingSetNodeID AProfile, BProfile;
+      (*OriginalInit)->Profile(AProfile, Context, /*Canonical=*/true);
+      (*ReplacementInit)->Profile(BProfile, Context, /*Canonical=*/true);
+      if (AProfile != BProfile) {
+        Report(Mismatch, Slot + " initializer");
+        return;
+      }
+    }
+  }
 }
 
 const clang::CXXRecordDecl *getCanonicalRecord(clang::QualType Type) {
@@ -437,18 +587,17 @@ public:
   bool VisitCallExpr(clang::CallExpr *Call) {
     if (isProteusFunction(Call, "proteus::jit_variable"))
       JitVariableCalls.push_back(Call);
+    else if (isExternalLambdaReplacement(Call))
+      ExternalLambdaReplacementCalls.push_back(Call);
+    else if (isProteusFunction(Call, "proteus::external_lambda") &&
+             Call->getNumArgs() == 3) {
+      ExternalLambdaCalls.push_back(Call);
+      recordRegisteredArgument(Call->getArg(1));
+    }
     else if (isProteusFunction(Call, "proteus::register_lambda") &&
              Call->getNumArgs() != 0 && !Call->getArg(0)->isTypeDependent()) {
       RegisterLambdaCalls.push_back(Call);
-      const clang::Expr *Argument = ignoreTransparentExprs(Call->getArg(0));
-      if (const auto *Lambda = llvm::dyn_cast<clang::LambdaExpr>(Argument)) {
-        DirectlyRegisteredLambdas.insert(Lambda);
-        DirectlyRegisteredLambdaLocations.insert(
-            Lambda->getBeginLoc().getRawEncoding());
-      }
-      if (const auto *Record = getCanonicalRecord(Argument->getType());
-          Record && Record->isLambda())
-        RegisteredLambdaTypes.insert(Record);
+      recordRegisteredArgument(Call->getArg(0));
     }
     return true;
   }
@@ -457,18 +606,60 @@ public:
   llvm::SmallVector<clang::FunctionDecl *, 32> Functions;
   llvm::SmallVector<clang::CallExpr *, 16> JitVariableCalls;
   llvm::SmallVector<clang::CallExpr *, 16> RegisterLambdaCalls;
+  llvm::SmallVector<clang::CallExpr *, 4> ExternalLambdaReplacementCalls;
+  llvm::SmallVector<clang::CallExpr *, 4> ExternalLambdaCalls;
   llvm::DenseSet<const clang::LambdaExpr *> DirectlyRegisteredLambdas;
   llvm::DenseSet<unsigned> DirectlyRegisteredLambdaLocations;
   llvm::DenseSet<const clang::CXXRecordDecl *> RegisteredLambdaTypes;
+
+private:
+  void recordRegisteredArgument(const clang::Expr *Argument) {
+    Argument = ignoreTransparentExprs(Argument);
+    if (const auto *Call = llvm::dyn_cast<clang::CallExpr>(Argument);
+        Call && isExternalLambdaReplacement(Call)) {
+      // Both expressions stand for the same registered lambda during the
+      // syntax-only validation pass. Preserve jit_variable checks on both.
+      for (const auto *Arg : Call->arguments())
+        recordRegisteredArgument(Arg);
+    }
+    if (const auto *Lambda = llvm::dyn_cast<clang::LambdaExpr>(Argument)) {
+      DirectlyRegisteredLambdas.insert(Lambda);
+      DirectlyRegisteredLambdaLocations.insert(
+          Lambda->getBeginLoc().getRawEncoding());
+    }
+    if (const auto *Record = getCanonicalRecord(Argument->getType());
+        Record && Record->isLambda())
+      RegisteredLambdaTypes.insert(Record);
+  }
 };
 
 class LambdaASTConsumer : public clang::ASTConsumer {
 public:
-  explicit LambdaASTConsumer(clang::CompilerInstance &CI) : CI(CI) {}
+  explicit LambdaASTConsumer(clang::CompilerInstance &CI,
+                             bool CaptureReplaySource = true)
+      : CI(CI), CaptureReplaySource(CaptureReplaySource) {}
+
+  bool HandleTopLevelDecl(clang::DeclGroupRef Group) override {
+    if (!CaptureReplaySource)
+      return true;
+    LambdaVisitor Visitor;
+    for (auto *D : Group)
+      Visitor.TraverseDecl(D);
+    for (auto *Call : Visitor.ExternalLambdaCalls)
+      captureReplaySource(Call);
+    return true;
+  }
 
   void HandleTranslationUnit(clang::ASTContext &Context) override {
     LambdaVisitor Visitor;
     Visitor.TraverseDecl(Context.getTranslationUnitDecl());
+
+    if (CaptureReplaySource)
+      for (auto *Call : Visitor.ExternalLambdaCalls)
+        captureReplaySource(Call);
+
+    for (const auto *Call : Visitor.ExternalLambdaReplacementCalls)
+      checkExternalLambdaReplacement(Call, Context);
 
     llvm::DenseMap<const clang::CallExpr *, const clang::LambdaExpr *>
         CaptureInitializers;
@@ -635,6 +826,89 @@ public:
   }
 
 private:
+  void captureReplaySource(clang::CallExpr *Call) {
+    if (!llvm::isa<clang::CXXDefaultArgExpr>(Call->getArg(2)))
+      return;
+    if (!CaptureAttempts.insert(Call).second)
+      return;
+    auto &Context = CI.getASTContext();
+    auto &SM = CI.getSourceManager();
+    const auto *Lambda = llvm::dyn_cast<clang::LambdaExpr>(
+        ignoreTransparentExprs(Call->getArg(1)));
+    auto Reject = [&](llvm::StringRef Message) {
+      unsigned ID = CI.getDiagnostics().getCustomDiagID(
+          clang::DiagnosticsEngine::Error, "proteus::external_lambda %0");
+      CI.getDiagnostics().Report(Call->getExprLoc(), ID) << Message;
+    };
+    if (!Lambda || Lambda->getBeginLoc().isMacroID() ||
+        Lambda->getEndLoc().isMacroID()) {
+      Reject("requires a direct lambda expression outside macro expansions");
+      return;
+    }
+    if (Lambda->isGenericLambda()) {
+      Reject("does not support generic lambdas");
+      return;
+    }
+    auto Begin = SM.getDecomposedLoc(Lambda->getBeginLoc());
+    auto EndLoc = clang::Lexer::getLocForEndOfToken(
+        Lambda->getEndLoc(), 0, SM, Context.getLangOpts());
+    auto End = SM.getDecomposedLoc(EndLoc);
+    if (Begin.first != End.first) {
+      Reject("requires a lambda contained in one source file");
+      return;
+    }
+    auto Path = [&](clang::FileID FID) {
+      llvm::SmallString<256> P(SM.getFileEntryRefForID(FID)->getName());
+      llvm::sys::fs::make_absolute(P);
+      llvm::sys::path::remove_dots(P, true);
+      return P.str().str();
+    };
+    llvm::json::Object Replay;
+    Replay["version"] = 1;
+    Replay["main"] = Path(SM.getMainFileID());
+    Replay["file"] = Path(Begin.first);
+    Replay["source"] = SM.getBufferData(Begin.first).str();
+    Replay["main-source"] = SM.getBufferData(SM.getMainFileID()).str();
+    llvm::json::Object Files;
+    for (auto It = SM.fileinfo_begin(); It != SM.fileinfo_end(); ++It) {
+      auto FID = SM.translateFile(It->first);
+      if (FID.isInvalid() || SM.isInSystemHeader(SM.getLocForStartOfFile(FID)))
+        continue;
+      Files[Path(FID)] = SM.getBufferData(FID).str();
+    }
+    Replay["files"] = std::move(Files);
+    Replay["begin"] = Begin.second;
+    Replay["end"] = End.second;
+    auto BeginPresumed = SM.getPresumedLoc(Lambda->getBeginLoc());
+    auto EndPresumed = SM.getPresumedLoc(EndLoc);
+    Replay["presumed-file"] = BeginPresumed.getFilename();
+    Replay["end-presumed-file"] = EndPresumed.getFilename();
+    Replay["line"] = BeginPresumed.getLine();
+    Replay["column"] = BeginPresumed.getColumn();
+    Replay["end-line"] = EndPresumed.getLine();
+    Replay["end-column"] = EndPresumed.getColumn();
+    llvm::json::Array Args;
+    for (const auto &Arg : CI.getInvocation().getCC1CommandLine())
+      Args.push_back(Arg);
+    Replay["cc1"] = std::move(Args);
+    llvm::SmallString<256> CWD;
+    llvm::sys::fs::current_path(CWD);
+    Replay["cwd"] = CWD.str().str();
+    std::string Text;
+    llvm::raw_string_ostream OS(Text);
+    OS << llvm::json::Value(std::move(Replay));
+    auto Type = Context.getConstantArrayType(
+        Context.CharTy.withConst(), llvm::APInt(64, Text.size() + 1), nullptr,
+        clang::ArraySizeModifier::Normal, 0);
+    auto *Literal = clang::StringLiteral::Create(
+        Context, Text, clang::StringLiteralKind::Ordinary, false, Type,
+        Call->getExprLoc());
+    Call->setArg(2, clang::ImplicitCastExpr::Create(
+                        Context, Context.getPointerType(Context.CharTy.withConst()),
+                        clang::CK_ArrayToPointerDecay, Literal, nullptr,
+                        clang::VK_PRValue, clang::FPOptionsOverride()));
+  }
+
   static void reportStorageHazard(clang::DiagnosticsEngine &Diagnostics,
                                   llvm::DenseSet<uint64_t> &Reported,
                                   clang::SourceLocation Location,
@@ -662,6 +936,8 @@ private:
   }
 
   clang::CompilerInstance &CI;
+  bool CaptureReplaySource;
+  llvm::DenseSet<const clang::CallExpr *> CaptureAttempts;
 };
 
 class LambdaASTCheckerAction : public clang::PluginASTAction {
@@ -681,5 +957,14 @@ protected:
 
 } // namespace
 
+#ifndef PROTEUS_AST_CHECKER_RUNTIME
 static clang::FrontendPluginRegistry::Add<LambdaASTCheckerAction>
     X("proteus-lambda-checker", "validate Proteus lambda API usage");
+#endif
+
+namespace proteus {
+std::unique_ptr<clang::ASTConsumer>
+createLambdaASTConsumer(clang::CompilerInstance &CI, bool CaptureReplaySource) {
+  return std::make_unique<LambdaASTConsumer>(CI, CaptureReplaySource);
+}
+} // namespace proteus

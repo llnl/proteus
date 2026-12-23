@@ -13,6 +13,8 @@ set(SOURCES
   Caching/StorageCache.cpp
   Frontend/CppJitCompiler.cpp
   Frontend/CppJitCompilerClang.cpp
+  ExternalLambda.cpp
+  ../pass/LambdaASTChecker.cpp
   Frontend/CUDAToolchain.cpp
   Frontend/HIPToolchain.cpp
   Frontend/JitFuncAttribute.cpp
@@ -76,6 +78,7 @@ endif()
 
 add_library(proteusCore INTERFACE)
 add_library(proteusFrontend INTERFACE)
+target_compile_definitions(proteus PRIVATE PROTEUS_AST_CHECKER_RUNTIME)
 
 target_compile_definitions(proteus PRIVATE ${LLVM_DEFINITIONS})
 target_compile_definitions(proteus PUBLIC
