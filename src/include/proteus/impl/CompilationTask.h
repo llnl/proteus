@@ -94,7 +94,8 @@ public:
         SpecializeDims(CGConfig.specializeDims()),
         SpecializeDimsRange(CGConfig.specializeDimsRange()),
         SpecializeLaunchBounds(CGConfig.specializeLaunchBounds()),
-        ExternalReplay(std::move(ExternalReplay)), DeviceArch(std::move(DeviceArch)) {
+        ExternalReplay(std::move(ExternalReplay)),
+        DeviceArch(std::move(DeviceArch)) {
     if (Config::get().traceSpecializations()) {
       llvm::SmallString<128> S;
       llvm::raw_svector_ostream OS(S);

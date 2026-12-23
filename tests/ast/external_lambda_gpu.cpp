@@ -19,10 +19,13 @@ void gpu(int *Data, int N) {
       [Data, N] __host__ __device__(int I) { Data[I] = N; },
       [Data, N] __host__ __device__(int I) { Data[I] += N; });
 
-  // expected-error@+1 {{host/device attributes}} expected-note@+1 {{original lambda is here}}
+  // expected-error@+1 {{host/device attributes}} expected-note@+1 {{original
+  // lambda is here}}
   __external_lambda_replacement([] __device__ {}, [] __host__ {});
-  // expected-error@+1 {{host/device attributes}} expected-note@+1 {{original lambda is here}}
+  // expected-error@+1 {{host/device attributes}} expected-note@+1 {{original
+  // lambda is here}}
   __external_lambda_replacement([] __host__ __device__ {}, [] __device__ {});
-  // expected-error@+1 {{host/device attributes}} expected-note@+1 {{original lambda is here}}
+  // expected-error@+1 {{host/device attributes}} expected-note@+1 {{original
+  // lambda is here}}
   __external_lambda_replacement([] __device__ {}, [] {});
 }

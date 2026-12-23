@@ -31,10 +31,10 @@ struct CppJitCompileRequest {
   const HashT &ModuleHash;
   std::string DeviceArch;
   // Internal translation-unit replay inputs. Empty for ordinary source strings.
-  std::string SourcePath;
-  std::vector<std::pair<std::string, std::string>> RemappedSources;
-  std::vector<std::string> OriginalCC1Args;
-  std::string WorkingDirectory;
+  std::string SourcePath{};
+  std::vector<std::pair<std::string, std::string>> RemappedSources{};
+  std::vector<std::string> OriginalCC1Args{};
+  std::string WorkingDirectory{};
   bool ValidateOnly = false;
 };
 

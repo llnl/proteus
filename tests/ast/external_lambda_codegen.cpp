@@ -5,6 +5,7 @@
 #include <proteus/JitInterface.h>
 
 void cannot_execute_validation_hook() {
-  // expected-error@+1 {{external lambda validation hook requires syntax-only compilation}}
+  // expected-error@+1 {{external lambda validation hook requires syntax-only
+  // compilation}}
   proteus::detail::__external_lambda_replacement([] {}, [] {});
 }

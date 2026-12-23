@@ -99,8 +99,8 @@ namespace detail {
 // or a runtime replacement mechanism.
 template <typename Original, typename Replacement>
 __attribute__((error("external lambda validation hook requires syntax-only "
-                     "compilation")))
-Replacement __external_lambda_replacement(const Original &, Replacement Value) {
+                     "compilation"))) Replacement
+__external_lambda_replacement(const Original &, Replacement Value) {
   return Value;
 }
 
@@ -176,8 +176,8 @@ register_lambda(L &&lambda) noexcept {
 template <class L>
 [[nodiscard]] inline auto external_lambda(std::string Filename, L &&lambda,
                                           const char *Replay = nullptr) {
-  __proteus_register_external_lambda(
-      detail::functor_id<std::decay_t<L>>(), Filename.c_str(), Replay);
+  __proteus_register_external_lambda(detail::functor_id<std::decay_t<L>>(),
+                                     Filename.c_str(), Replay);
   return register_lambda(std::forward<L>(lambda));
 }
 

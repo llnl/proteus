@@ -22,9 +22,9 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
-#include "llvm/Support/FileSystem.h"
 
 #include <algorithm>
 #include <iterator>
@@ -593,9 +593,8 @@ public:
              Call->getNumArgs() == 3) {
       ExternalLambdaCalls.push_back(Call);
       recordRegisteredArgument(Call->getArg(1));
-    }
-    else if (isProteusFunction(Call, "proteus::register_lambda") &&
-             Call->getNumArgs() != 0 && !Call->getArg(0)->isTypeDependent()) {
+    } else if (isProteusFunction(Call, "proteus::register_lambda") &&
+               Call->getNumArgs() != 0 && !Call->getArg(0)->isTypeDependent()) {
       RegisterLambdaCalls.push_back(Call);
       recordRegisteredArgument(Call->getArg(0));
     }
@@ -850,8 +849,8 @@ private:
       return;
     }
     auto Begin = SM.getDecomposedLoc(Lambda->getBeginLoc());
-    auto EndLoc = clang::Lexer::getLocForEndOfToken(
-        Lambda->getEndLoc(), 0, SM, Context.getLangOpts());
+    auto EndLoc = clang::Lexer::getLocForEndOfToken(Lambda->getEndLoc(), 0, SM,
+                                                    Context.getLangOpts());
     auto End = SM.getDecomposedLoc(EndLoc);
     if (Begin.first != End.first) {
       Reject("requires a lambda contained in one source file");
@@ -904,7 +903,8 @@ private:
         Context, Text, clang::StringLiteralKind::Ordinary, false, Type,
         Call->getExprLoc());
     Call->setArg(2, clang::ImplicitCastExpr::Create(
-                        Context, Context.getPointerType(Context.CharTy.withConst()),
+                        Context,
+                        Context.getPointerType(Context.CharTy.withConst()),
                         clang::CK_ArrayToPointerDecay, Literal, nullptr,
                         clang::VK_PRValue, clang::FPOptionsOverride()));
   }

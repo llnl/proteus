@@ -587,8 +587,8 @@ JitEngineDevice<ImplT>::compileAndRun(
   if (externalLambdaGeneration()) {
     if (!KernelInfo.hasLambdaCalleeInfo()) {
       SmallVector<std::pair<Function *, uint64_t>> Wrappers;
-      findFunctionsWithU64Metadata(getModule(KernelInfo), "proteus.wrapper_call",
-                                  Wrappers);
+      findFunctionsWithU64Metadata(getModule(KernelInfo),
+                                   "proteus.wrapper_call", Wrappers);
       SmallVector<uint64_t> IDs;
       for (auto [F, ID] : Wrappers)
         IDs.push_back(ID);
@@ -596,7 +596,8 @@ JitEngineDevice<ImplT>::compileAndRun(
       IDs.erase(std::unique(IDs.begin(), IDs.end()), IDs.end());
       KernelInfo.setLambdaCalleeInfo(std::move(IDs));
     }
-    ExternalReplay = prepareExternalLambdaReplay(KernelInfo.getLambdaCalleeInfo());
+    ExternalReplay =
+        prepareExternalLambdaReplay(KernelInfo.getLambdaCalleeInfo());
   }
 
   LaunchMemo &Memo = KernelInfo.getLaunchMemo();
@@ -633,8 +634,8 @@ JitEngineDevice<ImplT>::compileAndRun(
   const auto &EffectiveLambdaConstants =
       ExternalReplay ? EmptyLambdaCallsiteRuntimeConstants : LambdaJitValuesMap;
   HashT HashValue =
-      hash(getStaticHash(KernelInfo), RCVec, EffectiveLambdaConstants, BlockDim.x,
-           BlockDim.y, BlockDim.z, hashCodeGenConfig(CGConfig),
+      hash(getStaticHash(KernelInfo), RCVec, EffectiveLambdaConstants,
+           BlockDim.x, BlockDim.y, BlockDim.z, hashCodeGenConfig(CGConfig),
            hashRuntimeSpecializationConfig(CGConfig));
   if (CGConfig.specializeDims() || CGConfig.specializeDimsRange())
     HashValue = hash(HashValue, GridDim.x, GridDim.y, GridDim.z);
@@ -673,8 +674,7 @@ JitEngineDevice<ImplT>::compileAndRun(
 
   MemoryBufferRef KernelBitcode = getBitcode(KernelInfo);
   std::unique_ptr<MemoryBuffer> ObjBuf = nullptr;
-  const auto &LambdaCallsiteRuntimeConstants =
-      EffectiveLambdaConstants;
+  const auto &LambdaCallsiteRuntimeConstants = EffectiveLambdaConstants;
 
   auto CreateTask = [&]() {
     return CompilationTask{
@@ -691,7 +691,8 @@ JitEngineDevice<ImplT>::compileAndRun(
         /*CodeGenConfig */ CGConfig,
         /*DumpIR*/ Config::get().ProteusDumpLLVMIR,
         /*RelinkGlobalsByCopy*/ Config::get().ProteusRelinkGlobalsByCopy,
-        ExternalReplay, DeviceArch};
+        ExternalReplay,
+        DeviceArch};
   };
 
   if (Config::get().ProteusAsyncCompilation && !ExternalReplay) {

@@ -31,7 +31,7 @@ namespace {
 
 class ReplayValidationAction : public SyntaxOnlyAction {
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
-                                               StringRef) override {
+                                                 StringRef) override {
     return createLambdaASTConsumer(CI, /*CaptureReplaySource=*/false);
   }
 };
