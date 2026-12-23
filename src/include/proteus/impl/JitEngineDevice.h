@@ -583,8 +583,26 @@ JitEngineDevice<ImplT>::compileAndRun(
   auto &BinInfo = KernelInfo.getBinaryInfo();
   const auto &CGConfig = Config::get().getCGConfig(KernelInfo.getName());
 
+  std::shared_ptr<const ExternalLambdaReplay> ExternalReplay;
+  if (externalLambdaGeneration()) {
+    if (!KernelInfo.hasLambdaCalleeInfo()) {
+      SmallVector<std::pair<Function *, uint64_t>> Wrappers;
+      findFunctionsWithU64Metadata(getModule(KernelInfo),
+                                   "proteus.wrapper_call", Wrappers);
+      SmallVector<uint64_t> IDs;
+      for (auto [F, ID] : Wrappers)
+        IDs.push_back(ID);
+      llvm::sort(IDs);
+      IDs.erase(std::unique(IDs.begin(), IDs.end()), IDs.end());
+      KernelInfo.setLambdaCalleeInfo(std::move(IDs));
+    }
+    ExternalReplay =
+        prepareExternalLambdaReplay(KernelInfo.getLambdaCalleeInfo());
+  }
+
   LaunchMemo &Memo = KernelInfo.getLaunchMemo();
-  if (Memo.isEnabled()) {
+  const bool UseMemo = Memo.isEnabled() && !ExternalReplay;
+  if (UseMemo) {
     Memo.encode(KernelArgs, GridDim, BlockDim, getJITPassPluginGeneration(),
                 CGConfig, LambdaRegistry::instance().peekDeviceLaunchInfo());
     if (void *KernelFunc = Memo.lookup()) {
@@ -612,17 +630,22 @@ JitEngineDevice<ImplT>::compileAndRun(
   // Determine the hash based on dimension specialization.  If we do not
   // specialize IR based on grid dimensions, avoid hashing on those to
   // eliminate repeated compilation overhead.
+  const LambdaCallsiteRuntimeConstantsMap EmptyLambdaCallsiteRuntimeConstants;
+  const auto &EffectiveLambdaConstants =
+      ExternalReplay ? EmptyLambdaCallsiteRuntimeConstants : LambdaJitValuesMap;
   HashT HashValue =
-      hash(getStaticHash(KernelInfo), RCVec, LambdaJitValuesMap, BlockDim.x,
-           BlockDim.y, BlockDim.z, hashCodeGenConfig(CGConfig),
+      hash(getStaticHash(KernelInfo), RCVec, EffectiveLambdaConstants,
+           BlockDim.x, BlockDim.y, BlockDim.z, hashCodeGenConfig(CGConfig),
            hashRuntimeSpecializationConfig(CGConfig));
   if (CGConfig.specializeDims() || CGConfig.specializeDimsRange())
     HashValue = hash(HashValue, GridDim.x, GridDim.y, GridDim.z);
+  if (ExternalReplay)
+    HashValue = hash(HashValue, ExternalReplay->Hash);
 
   Dispatcher &Dispatch = getDispatcher();
 
   auto Launch = [&](void *KernelFunc) {
-    if (Memo.isEnabled())
+    if (UseMemo)
       Memo.insert(KernelFunc);
     return static_cast<DeviceError_t>(Dispatch
                                           .launch(KernelFunc, GridDim, BlockDim,
@@ -651,10 +674,7 @@ JitEngineDevice<ImplT>::compileAndRun(
 
   MemoryBufferRef KernelBitcode = getBitcode(KernelInfo);
   std::unique_ptr<MemoryBuffer> ObjBuf = nullptr;
-  const LambdaCallsiteRuntimeConstantsMap EmptyLambdaCallsiteRuntimeConstants;
-  const auto &LambdaCallsiteRuntimeConstants =
-      LambdaJitValuesMap.empty() ? EmptyLambdaCallsiteRuntimeConstants
-                                 : LambdaJitValuesMap;
+  const auto &LambdaCallsiteRuntimeConstants = EffectiveLambdaConstants;
 
   auto CreateTask = [&]() {
     return CompilationTask{
@@ -670,10 +690,12 @@ JitEngineDevice<ImplT>::compileAndRun(
         BinInfo.getVarNameToGlobalInfo(),
         /*CodeGenConfig */ CGConfig,
         /*DumpIR*/ Config::get().ProteusDumpLLVMIR,
-        /*RelinkGlobalsByCopy*/ Config::get().ProteusRelinkGlobalsByCopy};
+        /*RelinkGlobalsByCopy*/ Config::get().ProteusRelinkGlobalsByCopy,
+        ExternalReplay,
+        DeviceArch};
   };
 
-  if (Config::get().ProteusAsyncCompilation) {
+  if (Config::get().ProteusAsyncCompilation && !ExternalReplay) {
     //  If there is no compilation pending for the specialization, post the
     //  compilation task to the compiler.
     if (!AsyncCompiler->isCompilationPending(HashValue)) {

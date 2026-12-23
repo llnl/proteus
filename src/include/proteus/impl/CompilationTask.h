@@ -7,6 +7,7 @@
 #include "proteus/impl/CoreLLVM.h"
 #include "proteus/impl/CoreLLVMDevice.h"
 #include "proteus/impl/Debug.h"
+#include "proteus/impl/ExternalLambda.h"
 #include "proteus/impl/Hashing.h"
 #include "proteus/impl/LambdaCallsite.h"
 #include "proteus/impl/Utils.h"
@@ -38,6 +39,8 @@ private:
   bool SpecializeDims;
   bool SpecializeDimsRange;
   bool SpecializeLaunchBounds;
+  std::shared_ptr<const ExternalLambdaReplay> ExternalReplay;
+  std::string DeviceArch;
 
   std::unique_ptr<Module> cloneKernelModule(LLVMContext &Ctx) {
     TIMESCOPE(CompilationTask, cloneKernelModule);
@@ -76,7 +79,9 @@ public:
       const LambdaCallsiteRuntimeConstantsMap &LambdaCallsiteRuntimeConstants,
       const std::unordered_map<std::string, GlobalVarInfo> &VarNameToGlobalInfo,
       const CodeGenerationConfig &CGConfig, bool DumpIR,
-      bool RelinkGlobalsByCopy)
+      bool RelinkGlobalsByCopy,
+      std::shared_ptr<const ExternalLambdaReplay> ExternalReplay = nullptr,
+      std::string DeviceArch = {})
       : Dispatch(&Dispatch), Bitcode(Bitcode), HashValue(HashValue),
         Name(std::move(Name)), BlockDim(BlockDim), GridDim(GridDim),
         RCVec(RCVec), LambdaCalleeInfo(LambdaCalleeInfo),
@@ -88,7 +93,9 @@ public:
         SpecializeArgs(CGConfig.specializeArgs()),
         SpecializeDims(CGConfig.specializeDims()),
         SpecializeDimsRange(CGConfig.specializeDimsRange()),
-        SpecializeLaunchBounds(CGConfig.specializeLaunchBounds()) {
+        SpecializeLaunchBounds(CGConfig.specializeLaunchBounds()),
+        ExternalReplay(std::move(ExternalReplay)),
+        DeviceArch(std::move(DeviceArch)) {
     if (Config::get().traceSpecializations()) {
       llvm::SmallString<128> S;
       llvm::raw_svector_ostream OS(S);
@@ -136,6 +143,14 @@ public:
 
     LLVMContext Ctx;
     std::unique_ptr<Module> M = cloneKernelModule(Ctx);
+    if (ExternalReplay) {
+      M = replayExternalLambdas(*M, Name.base(), *ExternalReplay, DeviceArch);
+      // A replay can change the lambda call graph. Old callsite specialization
+      // metadata must not be applied to new calls. Captures remain ordinary
+      // live kernel arguments; argument/dimension specialization still applies.
+      LambdaCalleeInfo.clear();
+      LambdaCallsiteRuntimeConstants.clear();
+    }
 
     PROTEUS_DBG(Logger::logfile(HashValue.toString() + ".input.ll", *M));
 

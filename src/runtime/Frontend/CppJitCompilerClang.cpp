@@ -1,6 +1,7 @@
 #include "proteus/TimeTracing.h"
 #include "proteus/impl/Frontend/CUDAToolchain.h"
 #include "proteus/impl/Frontend/CppJitCompiler.h"
+#include "proteus/impl/Frontend/LambdaASTChecker.h"
 
 #include <clang/CodeGen/CodeGenAction.h>
 #include <clang/Driver/Compilation.h>
@@ -8,6 +9,8 @@
 #include <clang/Driver/Tool.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/CompilerInvocation.h>
+#include <clang/Frontend/FrontendActions.h>
+#include <clang/Lex/HeaderSearchOptions.h>
 #include <clang/Lex/PreprocessorOptions.h>
 
 #include <llvm/ADT/STLExtras.h>
@@ -25,6 +28,13 @@ using namespace clang;
 using namespace llvm;
 
 namespace {
+
+class ReplayValidationAction : public SyntaxOnlyAction {
+  std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
+                                                 StringRef) override {
+    return createLambdaASTConsumer(CI, /*CaptureReplaySource=*/false);
+  }
+};
 
 void appendCUDAToolchainArgs(std::vector<std::string> &ArgStorage,
                              TargetModelType TargetModel) {
@@ -178,7 +188,9 @@ private:
     CompilerInstance TempCompiler;
     initializeCompilerInstance(TempCompiler);
 
-    std::string SourceName = Request.ModuleHash.toString() + ".cpp";
+    std::string SourceName = Request.SourcePath.empty()
+                                 ? Request.ModuleHash.toString() + ".cpp"
+                                 : Request.SourcePath;
 
     std::vector<std::string> ArgStorage;
     // Keep Clang in optimized frontend/codegen mode so it emits optimized-mode
@@ -221,6 +233,31 @@ private:
     auto Invocation = createCompilerInvocation(Clangxx, ArgStorage,
                                                TempCompiler, "Clang IR build");
 
+    if (!Request.OriginalCC1Args.empty()) {
+      CompilerInvocation Original;
+      SmallVector<const char *> OriginalArgs;
+      for (const auto &Arg : Request.OriginalCC1Args)
+        OriginalArgs.push_back(Arg.c_str());
+      if (!CompilerInvocation::CreateFromArgs(Original, OriginalArgs,
+                                              TempCompiler.getDiagnostics()))
+        reportFatalError("Cannot restore external lambda compiler context");
+      // Restore source language, macros, forced includes and search paths, but
+      // keep the frontend's device target and clean code-generation pipeline.
+      // In particular never reload the AOT pass/plugin or its output options.
+      bool IsDevice = Invocation->getLangOpts().CUDAIsDevice;
+      Invocation->getLangOpts() = Original.getLangOpts();
+      Invocation->getLangOpts().CUDAIsDevice = IsDevice;
+      Invocation->getHeaderSearchOpts() = Original.getHeaderSearchOpts();
+      Invocation->getPreprocessorOpts() = Original.getPreprocessorOpts();
+      Invocation->getFileSystemOpts().WorkingDir = Request.WorkingDirectory;
+      if (!Invocation->getPreprocessorOpts().ImplicitPCHInclude.empty() ||
+          Invocation->getLangOpts().Modules)
+        reportFatalError("external_lambda does not support precompiled headers "
+                         "or Clang modules");
+      Invocation->getPreprocessorOpts().RemappedFiles.clear();
+      Invocation->getPreprocessorOpts().RemappedFileBuffers.clear();
+    }
+
 #if LLVM_VERSION_MAJOR >= 21
     CompilerInstance Compiler(Invocation);
 #else
@@ -234,6 +271,18 @@ private:
         MemoryBuffer::getMemBuffer(Request.Code, SourceName);
     Compiler.getPreprocessorOpts().addRemappedFile(SourceName,
                                                    Buffer.release());
+
+    for (const auto &[Path, Source] : Request.RemappedSources)
+      if (Path != SourceName)
+        Compiler.getPreprocessorOpts().addRemappedFile(
+            Path, MemoryBuffer::getMemBufferCopy(Source, Path).release());
+
+    if (Request.ValidateOnly) {
+      ReplayValidationAction Action;
+      if (!Compiler.ExecuteAction(Action))
+        reportFatalError("external lambda AST validation failed");
+      return CppJitArtifact::llvmIR(nullptr, nullptr);
+    }
 
     EmitLLVMOnlyAction Action;
     if (!Compiler.ExecuteAction(Action))

@@ -1,0 +1,1 @@
+[Data, Scale] PROTEUS_HOST_DEVICE(size_t I) { Data[I] = ; }

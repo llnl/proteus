@@ -1,0 +1,3 @@
+[V, Weight = proteus::jit_variable(Weight)] PROTEUS_HOST_DEVICE(int I, int J) {
+  V(I, J) = Weight * (I + 4 * J) + Bias + 11;
+}
